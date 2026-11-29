@@ -36,10 +36,14 @@ ok('yyyy-mm-dd 正常解析', () => {
   assert.strictEqual(d.getDate(), 19);
 });
 ok('MM-DD 自动补年份（跨年归到明年）', () => {
-  const d = M.parseDate('11-19');
+  // 用"今天 + 10 天"生成，避免测试在 11 月下旬跑时 11-19 已经过去，
+  // 把 parseDate 的"取最近一次"误判成失败。
+  const future = M.addDays(NOW, 10);
+  const md = M.dayKeyOf(future).slice(5);
+  const d = M.parseDate(md);
   assert.ok(d instanceof Date && !isNaN(d));
-  assert.strictEqual(d.getMonth(), 10);
-  assert.strictEqual(d.getDate(), 19);
+  assert.strictEqual(d.getMonth(), future.getMonth());
+  assert.strictEqual(d.getDate(), future.getDate());
   assert.ok(d >= M.startOfDay(NOW), '解析出的日期不应早于今天');
 });
 ok('空值返回 null', () => {
@@ -96,9 +100,13 @@ const rows = [
   { id: 'b', t: TODAY_NOW, credit: 2.5, model: 'm2', purpose: 'conversation' },
   { id: 'c', t: YEST_SAME, credit: 9, model: 'm1', purpose: 'conversation' }
 ];
+// 本机 tail 必须落在"今天且 lastSync 之后"：凌晨跑测试时 now-5min 会掉到昨天，
+// 导致 todayStat 少算 3 分。这里用当天 00:01 与 lastSync 的较大值，跨午夜也稳定。
+const tailAt = new Date(Math.max(M.startOfDay(NOW).getTime() + 60000,
+                                  lastSync.getTime() + 60000));
 const ledger = [
-  { id: 'l1', time: new Date(NOW.getTime() - 5 * 60000), type: 'consume', points: 3, model: 'm1', tokens: 10 },
-  { id: 'l2', time: new Date(NOW.getTime() - 90 * 60000), type: 'consume', points: 8, model: 'm1', tokens: 10 }
+  { id: 'l1', time: tailAt, type: 'consume', points: 3, model: 'm1', tokens: 10 },
+  { id: 'l2', time: new Date(lastSync.getTime() - 60 * 60000), type: 'consume', points: 8, model: 'm1', tokens: 10 }
 ];
 M.configure({
   prefs: () => ({ holiday: false, signin: false }),
@@ -111,7 +119,7 @@ M.configure({
   }),
   data: () => ({
     ledger,
-    recent: [[NOW.getTime() - 5 * 60000, 3], [NOW.getTime() - 90 * 60000, 8]],
+    recent: [[tailAt.getTime(), 3], [lastSync.getTime() - 60 * 60000, 8]],
     today: { consumed: 999, tokens: 55 },
     daily: [],
     hourly: [],
@@ -148,6 +156,27 @@ ok('每日序列：今天用实时值，昨天用云端逐日', () => {
   assert.strictEqual(s.length, 2);
   assert.strictEqual(s[1].consumed, 7);
   assert.strictEqual(s[0].consumed, 9);
+});
+ok('周/月区间用云端按天聚合，不受 1500 条逐笔截断影响', () => {
+  const wd = (NOW.getDay() + 6) % 7;
+  const monday = M.addDays(NOW, -wd);
+  const daily = [];
+  for (let i = 0; i <= wd; i++) {
+    const d = M.addDays(monday, i);
+    daily.push({ date: M.dayKeyOf(d), points: i === wd ? 1000 : 1 });
+  }
+  const manyRows = Array.from({ length: 1600 }, (_, i) => ({
+    id: 'r' + i, t: TODAY + ' 10:00:00', credit: 0.01, model: 'm', purpose: 'conversation'
+  }));
+  M.configure({
+    account: () => ({
+      status: 'connected', lastSync: fmt(lastSync),
+      cloud: { total: 2000, available: 1000, used: 1000 },
+      usageRows: manyRows, daily
+    }),
+    data: () => ({ ledger: [], recent: [], today: {}, daily: [], hourly: [], models: [] })
+  });
+  assert.strictEqual(M.quotaWindow('week').sum, 1000 + wd);
 });
 
 /* ---------------- 未连接时回落本机 ---------------- */
@@ -226,7 +255,7 @@ M.configure({
   }),
   data: () => ({
     ledger,
-    recent: [[NOW.getTime() - 5 * 60000, 3]],
+    recent: [[tailAt.getTime(), 3]],
     today: { consumed: 999, tokens: 55 },
     daily: [],
     hourly: [],

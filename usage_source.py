@@ -342,6 +342,8 @@ class UsageService:
         self._build_lock = threading.Lock()
         self._thread = None
         self._started_at = 0
+        self._rev = 0
+        self._agg_sig = None
         self.source = data_source.resolve()   # 最近一次解析到的数据目录
 
     # ---------- 对外 ----------
@@ -370,6 +372,22 @@ class UsageService:
         # 不要拿上一次的旧数据当成“已生效”。
         self._build_safe(wait=5)
         return self.get(3)
+
+    def get_since(self, rev=None):
+        """按版本号取数据：前端 60 秒刷新时，没变化就只回一个很小的 unchanged。"""
+        data = self.get(3)
+        if rev is not None:
+            try:
+                if int(rev) == int((data.get("meta") or {}).get("rev") or -1):
+                    return {"unchanged": True,
+                            "rev": (data.get("meta") or {}).get("rev")}
+            except Exception:
+                pass
+        return data
+
+    def refresh_since(self, rev=None):
+        self._build_safe(wait=5)
+        return self.get_since(rev)
 
     def clear_cache(self):
         """删掉解析缓存（.cache/usage.json）：换过数据目录、或缓存与记录对不上时用。
@@ -423,6 +441,7 @@ class UsageService:
         return {
             "meta": {"now": now.isoformat(), "updated": now.strftime("%H:%M"),
                      "updatedFull": now.strftime("%m-%d %H:%M"), "nowHour": now.hour,
+                     "rev": getattr(self, "_rev", 0),
                      "source": "local", "records": 0, "days": 0, "error": None,
                      "coverDays": 0, "recordsTotal": 0, "daysTotal": 0,
                      "sourcePath": src.get("home") or "", "sourceKind": "none",
@@ -509,6 +528,27 @@ class UsageService:
         if set(stats) != set(prev):
             dirty = True
 
+        now = dt.datetime.now()
+
+        def _stamp(path):
+            try:
+                return os.path.getmtime(path)
+            except OSError:
+                return 0
+
+        # 聚合签名：文件没变、配置/别名没变、还在同一个小时 → 直接复用上一次聚合。
+        # 以前每 60 秒把 1.4 万条记录重新分组一遍，纯属白烧 CPU。
+        agg_sig = (self.source.get("home"), now.date().isoformat(), now.hour,
+                   _stamp(CONFIG_PATH), _stamp(ALIAS_PATH))
+        if not dirty and self._data and self._agg_sig == agg_sig:
+            out = dict(self._data)
+            meta = dict(out.get("meta") or {})
+            meta["updated"] = now.strftime("%H:%M")
+            meta["updatedFull"] = now.strftime("%m-%d %H:%M")
+            meta["cached"] = True
+            out["meta"] = meta
+            return out
+
         records = sorted(merged.values(), key=lambda r: r["ts"])
         if not records and self.source.get("hasDb"):
             # JSONL 完全没有（公司策略清理 / 换机）时，用 workbuddy.db 的会话汇总兜底
@@ -516,7 +556,10 @@ class UsageService:
         else:
             data = self._aggregate(records)
         data = self._ensure_shape(data)
+        self._rev += 1
+        data["meta"]["rev"] = self._rev
         data["meta"]["cached"] = not dirty
+        self._agg_sig = agg_sig
         if dirty:
             try:
                 fsutil.save_json(CACHE_PATH,

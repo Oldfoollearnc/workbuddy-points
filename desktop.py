@@ -40,8 +40,12 @@ from ctypes import wintypes
 # 开发态确实要 CDP（tools/live.py 截图 / 导出 session.bin）时，显式设 WB_CDP=1，
 # 由 main() 在启动前补参数；正常使用永远不打开。
 _ENV_ARGS = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
-_BASE_ARGS = "--disable-gpu --disable-gpu-compositing"
-os.environ.setdefault(_ENV_ARGS, _BASE_ARGS)
+# 默认交给 WebView2 使用 GPU 合成：关闭 GPU 会明显牺牲滚动/动画流畅度。
+# 只有显式设置 WB_DISABLE_GPU=1 时才退回软件渲染（老显卡/远程桌面出问题时用）。
+_DISABLE_GPU = str(os.environ.get("WB_DISABLE_GPU") or "").strip() == "1"
+_BASE_ARGS = "--disable-gpu --disable-gpu-compositing" if _DISABLE_GPU else ""
+if _BASE_ARGS:
+    os.environ.setdefault(_ENV_ARGS, _BASE_ARGS)
 
 import webview
 
@@ -56,7 +60,7 @@ from win32_utils import (      # noqa: E402  Win32 底层工具（拆分自本�
     RECT, POINT, MONITORINFO,
     dpi_scale, work_area, virtual_screen, clamp_main_pos,
     set_app_id, find_hwnd, on_taskbar, round_corners, strip_nonclient,
-    enable_snap_support, MONITORINFO,
+    set_taskbar_button, enable_snap_support, MONITORINFO,
     single_instance, signal_show,
     watch_shutdown, shutting_down,
     set_clipboard,
@@ -279,7 +283,7 @@ def set_window_icons():
         user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     except Exception:
         pass
-    for title in (POPUP_TITLE, MAIN_TITLE, LOGIN_TITLE):
+    for title in (POPUP_TITLE, MAIN_TITLE, MINI_TITLE, LOGIN_TITLE):
         hwnd = user32.FindWindowW(None, title)
         if not hwnd:
             continue
@@ -443,6 +447,9 @@ class Desktop:
         self.mini = webview.create_window(
             MINI_TITLE,
             INDEX + "#mini",
+            # 迷你条也必须挂桌面桥：没有 js_api 时它读不到真实数据，
+            # 拖动/单击/双击/关闭也会全部失效（前端 bridge.has() === false）。
+            js_api=api,
             width=MINI_W + 2,
             height=MINI_H + 2,
             x=mini_x,
@@ -474,6 +481,10 @@ class Desktop:
         )
         self.login_win.events.closing += self._on_login_closing
         self.account.attach(self.login_win)
+        # 窗口句柄要到 webview.start 之后才真正存在；这里多补几次，
+        # 确保小窗固定有任务栏按钮、迷你条始终不占任务栏。
+        for delay in (0.8, 2.0, 5.0):
+            threading.Timer(delay, self._apply_taskbar_policy).start()
         threading.Thread(target=self._watch_minimize, daemon=True).start()
         threading.Thread(target=self._watch_popup_click, daemon=True).start()
         threading.Thread(target=self._watch_shutdown, daemon=True).start()
@@ -481,6 +492,15 @@ class Desktop:
         log(f"windows created, scale={s}, popup={pw}x{ph}, main={main_w}x{main_h}")
 
     # ---------- 显隐 ----------
+
+    def _apply_taskbar_policy(self):
+        """把任务栏显示策略钉死，避免不同 Windows/DPI 下表现不一致。"""
+        try:
+            set_taskbar_button(find_hwnd(POPUP_TITLE), True)
+            set_taskbar_button(find_hwnd(MINI_TITLE), False)
+            set_taskbar_button(find_hwnd(LOGIN_TITLE), False)
+        except Exception as e:
+            log(f"taskbar policy error: {e}")
 
     def show_popup(self):
         if not self.popup:
@@ -503,6 +523,8 @@ class Desktop:
                 user32.ShowWindow(mh, 0)
 
             hwnd = user32.FindWindowW(None, POPUP_TITLE)
+            if hwnd:
+                set_taskbar_button(hwnd, True)      # 小窗固定占任务栏，任何机器都一样
             # 连击判定：刚收起不到 450ms 又打开 → 不播入场动画，否则一开一关会"闪"
             calm = (self._popup_shown_at - getattr(self, "_popup_hidden_at", 0)) > 0.45
             if hwnd:
@@ -531,6 +553,8 @@ class Desktop:
                     self._safe_js(self.popup, "window.App && App.playEnter('popup')")
                 else:
                     self._safe_js(self.popup, "window.App && App.burstShake()")
+                # 隐藏期间数据可能变了：显示后异步补一次，不阻塞窗口出现
+                self._safe_js(self.popup, "window.App && App.reloadAfterShow && App.reloadAfterShow()")
                 self._fg_at_show = int(user32.GetForegroundWindow() or 0)
         threading.Timer(0.35, self._refresh_popup_layout).start()
         threading.Timer(0.15, set_window_icons).start()
@@ -553,7 +577,7 @@ class Desktop:
             if not self._popup_visible.wait(2.0):
                 prev_down = None
                 continue
-            time.sleep(0.045)
+            time.sleep(0.060)
             try:
                 hwnd = user32.FindWindowW(None, POPUP_TITLE)
                 if not hwnd or not user32.IsWindowVisible(hwnd):
@@ -944,11 +968,18 @@ class Desktop:
         if not self.mini:
             return {"ok": False}
         try:
+            hwnd = find_hwnd(MINI_TITLE)
+            if hwnd:
+                set_taskbar_button(hwnd, False)    # 迷你条永远不占任务栏
+                # 隐藏期间 WebView2 可能被挂起，先强制出一帧，避免显示成白条
+                self._nudge(hwnd)
             self.mini.show()
             hwnd = find_hwnd(MINI_TITLE)
             if hwnd:
                 user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0,
                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)  # 提到最前
+                # show() 之后补一次真实数据渲染：迷你条可能已经隐藏很久
+                self._safe_js(self.mini, "window.App && (App.beforeShow(), App.reloadAfterShow && App.reloadAfterShow())")
             return {"ok": True}
         except Exception as e:
             log(f"show_mini failed: {e}")
@@ -1104,12 +1135,16 @@ class Desktop:
         return dx, dy
 
     def _align_popup(self, hwnd, attempt=0):
-        """显示后再校正一次（pywebview 可能套用自己的布局），只做必要的修正。"""
+        """显示后再校正一次（pywebview 可能套用自己的布局），只做必要的修正。
+
+        以前固定排 8 次定时器，即使窗口已经贴边也继续 SetWindowPos；现在
+        最多 3 次，而且 dx/dy 都为 0 就立刻停。
+        """
         try:
             dx, dy = self._align_popup_once(hwnd)
             if attempt == 0:
                 log(f"align: target={self.pop_size[0]}x{self.pop_size[1]} dx={dx} dy={dy}")
-            if attempt < 8:
+            if attempt < 2 and (dx or dy):
                 threading.Timer(0.15, lambda: self._align_popup(hwnd, attempt + 1)).start()
         except Exception as e:
             log(f"align error: {e}")
@@ -1189,7 +1224,7 @@ class Desktop:
             self.usage.refresh()
         except Exception as e:
             log(f"refresh error: {e}")
-        for win in (self.popup, self.main, getattr(self, "login_win", None)):
+        for win in (self.popup, self.main, self.mini, getattr(self, "login_win", None)):
             self._safe_js(win, "window.App && App.reloadUsage()")
         self.update_tray_tip()
         return True
@@ -1366,11 +1401,15 @@ class Api:
     def __init__(self, app: Desktop):
         self._desk = app
 
-    def get_usage(self):
-        return self._desk.usage.get()
+    def get_usage(self, rev=None):
+        return self._desk.usage.get_since(rev)
 
     def get_account(self):
         return self._desk.account.snapshot()
+
+    def get_account_meta(self):
+        """轻量账号状态：前端轮询用，避免每 60 秒搬一遍 usageRows。"""
+        return self._desk.account.meta_snapshot()
 
     def account_login(self):
         return self._desk.account.open_login()
@@ -1379,7 +1418,8 @@ class Api:
         return self._desk.account.probe()
 
     def account_sync(self):
-        return self._desk.account.sync()
+        # 手动同步最多等 4 秒锁：签到/任务正在用页面时，用户能看到"排队"而不是立刻失败
+        return self._desk.account.sync(wait=4)
 
     def account_set_interval(self, minutes):
         return self._desk.account.set_interval(minutes)
@@ -1761,8 +1801,8 @@ class Api:
         except Exception as e:
             return {"ok": False, "error": str(e)[:160]}
 
-    def refresh_usage(self):
-        return self._desk.usage.refresh()
+    def refresh_usage(self, rev=None):
+        return self._desk.usage.refresh_since(rev)
 
     def save_quota(self, total, cycle_start, cycle_end):
         try:
@@ -2029,6 +2069,32 @@ def main():
             log(f"auto relogin failed: {e}")
     app.account.on_expired = _auto_relogin
 
+    def _account_status(meta):
+        """只推状态：登录中 / 已过期 / 同步失败，不重拉 1500 条逐笔。"""
+        try:
+            payload = json.dumps(meta or {}, ensure_ascii=False)
+            for w in (app.main, app.popup, app.mini):
+                app._safe_js(w, "window.App && App.applyAccountMeta(%s)" % payload)
+        except Exception as e:
+            log(f"account status push failed: {e}")
+
+    def _account_synced():
+        """同步成功：三个窗口立刻刷新，不再等前端的 60 秒轮询。"""
+        try:
+            for w in (app.main, app.popup, app.mini):
+                app._safe_js(w, "window.App && App.reloadAfterSync && App.reloadAfterSync()")
+            app.update_tray_tip()
+        except Exception as e:
+            log(f"account synced push failed: {e}")
+
+    def _login_detected():
+        app.notify("登录成功，正在同步账号数据…", "info")
+        _account_status({"status": "logining", "busy": True})
+
+    app.account.on_status = _account_status
+    app.account.on_synced = _account_synced
+    app.account.on_login_detected = _login_detected
+
     if "--sync" in sys.argv:      # 诊断用：启动后立即同步一次并写日志
         def _one_shot():
             # 固定 sleep 4 太短：窗口刚建好、页面还没导航完时 sync() 会直接失败，
@@ -2252,7 +2318,7 @@ def main():
                     return
     threading.Thread(target=_sync_tray_theme, daemon=True).start()
 
-    log("webview.start")
+    log("webview.start (gpu=%s)" % ("off" if _DISABLE_GPU else "on"))
     # 开发态才开 CDP（WB_CDP=1）：正式使用时不带调试端口
     if cdp_enabled():
         os.environ[_ENV_ARGS] = ("%s --remote-debugging-port=%d --remote-allow-origins=*"

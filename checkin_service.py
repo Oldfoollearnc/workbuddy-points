@@ -102,6 +102,9 @@ class CheckinService:
         self.on_update = None           # 后台跑完一轮后的回调（刷新界面）
         self._fail_streak = 0           # 连续失败次数，用于退避
         self._tasks = {}                # 成长任务缓存 {"at": ts, "data": {...}}
+        # 任务接口单飞：三个窗口启动时都会请求，不能各自拿锁排队再互相超时。
+        self._tasks_fetching = False
+        self._tasks_ready = threading.Event()
         self.state = {
             "status": "idle",           # idle | running | done | failed
             "result": None,
@@ -507,22 +510,47 @@ class CheckinService:
     # ---------------- 成长计划任务（只读，给活动卡用） ----------------
 
     def tasks(self, ttl=1800):
-        """任务完成度与截止提醒。缓存 30 分钟——这组接口容易 401，别每轮都打。"""
+        """任务完成度与截止提醒。缓存 30 分钟——这组接口容易 401，别每轮都打。
+
+        三个窗口会在启动阶段同时调用；这里做成单飞：第一个去取，其余的等它，
+        不再出现「一个拿锁、另外两个等 8 秒后报 busy」的启动卡顿。
+        """
         now = time.time()
         with self.lock:
             cached = self._tasks.get("data")
             if cached and now - self._tasks.get("at", 0) < ttl:
                 return cached
-        data = self._fetch_tasks()
-        if data.get("ok"):
+            waiter = self._tasks_fetching
+            if not waiter:
+                self._tasks_fetching = True
+                self._tasks_ready.clear()
+
+        if waiter:
+            # 等第一个请求结束；最多 12 秒，超时就如实说忙，不阻塞界面。
+            self._tasks_ready.wait(12)
             with self.lock:
-                self._tasks = {"at": now, "data": data}
-        elif cached:
-            # 拿不到就沿用上次的，界面上标个"旧"比整块空掉好
-            stale = dict(cached)
-            stale["stale"] = True
-            return stale
-        return data
+                cached = self._tasks.get("data")
+            if cached:
+                return cached
+            return {"ok": False, "at": dt.datetime.now().strftime("%H:%M"),
+                    "completed": 0, "total": 0, "claimedCredit": 0,
+                    "todoCredit": 0, "dueSoon": [], "error": "任务正在读取，稍后再看"}
+
+        try:
+            data = self._fetch_tasks()
+            if data.get("ok"):
+                with self.lock:
+                    self._tasks = {"at": now, "data": data}
+            elif cached:
+                # 拿不到就沿用上次的，界面上标个"旧"比整块空掉好
+                stale = dict(cached)
+                stale["stale"] = True
+                return stale
+            return data
+        finally:
+            with self.lock:
+                self._tasks_fetching = False
+            self._tasks_ready.set()
 
     def _fetch_tasks(self):
         out = {"ok": False, "at": dt.datetime.now().strftime("%H:%M"),
@@ -531,7 +559,13 @@ class CheckinService:
         if self.account.state.get("autoLogin") is False or not self.account.win:
             out["error"] = "未连接账号"
             return out
-        got = self.account._sync_lock.acquire(timeout=8)
+        if getattr(self.account, "_login_active", False):
+            out["error"] = "正在扫码登录，先完成登录"
+            return out
+        if self.account.state.get("status") in ("disconnected", "expired"):
+            out["error"] = "登录已过期，先重新连接账号"
+            return out
+        got = self.account._sync_lock.acquire(timeout=5)
         if not got:
             out["error"] = "账号正在同步，稍后再看"
             return out
@@ -542,6 +576,7 @@ class CheckinService:
             r = self._call(GROWTH_TASKS, "GET")
             if r.get("status") != 200:
                 out["error"] = self._http_hint(r, "任务进度读取失败")
+                _log("tasks unavailable: status=%s %s" % (r.get("status"), out["error"]))
                 return out
             items = ((r.get("json") or {}).get("data") or {}).get("tasks") or []
             if not isinstance(items, list):
@@ -663,7 +698,7 @@ class CheckinService:
 
             # 失败时按 1 → 5 → 15 分钟退避，最多三次；成功立刻清零。
             # 不加这个，一次网络抖动就要等到下个自然节点（可能 4 小时后）。
-            if reason in ("no_account", "logged_out", "login_active"):
+            if reason in ("no_account", "logged_out", "login_active", "expired"):
                 # 没连账号 / 退出登录 / 正在扫码：不是失败，别按 1→5→15 分钟退避空转。
                 wait = 3600.0
             elif not self.options.get("auto", True):
@@ -789,6 +824,10 @@ class CheckinService:
             res["error"] = "还没连接账号。点右上角头像 →「连接账号」，扫一次码就能自动签到"
             res["reason"] = "no_account"
             return res
+        if self.account.state.get("status") == "expired":
+            res["error"] = "登录已过期，先重新连接账号再签到"
+            res["reason"] = "expired"
+            return res
 
         # 正在扫码：后台轮询（_watch_loop 会定时调 run）绝对不能插进来，
         # 它一旦走到 401 自愈就会整页 load_url，把二维码刷掉。文案与 probe() 保持一致。
@@ -829,6 +868,12 @@ class CheckinService:
                     if self._reload_page():
                         st = self._call(STATUS_PATH, "POST", retry=0)
                 if st.get("status") != 200:
+                    if st.get("status") in (401, 403):
+                        # 不要只重试到地老天荒：确认一下会话是否真的失效，让界面弹一次登录
+                        try:
+                            self.account.revalidate()
+                        except Exception as e:
+                            _log("checkin revalidate error: %s" % e)
                     res["error"] = self._http_hint(st, "读取签到状态失败")
                     res["reason"] = "status_failed"
                     return res

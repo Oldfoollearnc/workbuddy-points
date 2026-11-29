@@ -52,9 +52,13 @@ class MapTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="wbpts-map-")
         self.cache = os.path.join(self.tmp, "account.json")
         self.cookie = os.path.join(self.tmp, "session.bin")
+        self.marker = os.path.join(self.tmp, "logout.pending")
         self.patches = [
             mock.patch.object(A, "CACHE", self.cache),
             mock.patch.object(A, "COOKIE_FILE", self.cookie),
+            # 不隔离这个路径的话，跑一次测试就会在仓库根目录写 logout.pending，
+            # 开发态下次启动会把用户 Cookie 当"待注销"清掉。
+            mock.patch.object(A, "LOGOUT_MARKER", self.marker),
         ]
         for p in self.patches:
             p.start()

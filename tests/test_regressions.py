@@ -66,6 +66,31 @@ class CycleStartTest(unittest.TestCase):
         out = A.AccountService._map(svc, bill)
         self.assertEqual(out["cloud"]["cycleStartText"], "2026-10-01")
 
+    def test_expired_package_start_is_ignored(self):
+        """上一周期的包还在响应里时，不能把周期起点拉回上一周期。"""
+        svc = A.AccountService.__new__(A.AccountService)
+        today = dt.date.today()
+        current = (today - dt.timedelta(days=2)).isoformat() + " 00:00:00"
+        old_end = (today - dt.timedelta(days=1)).isoformat() + " 00:00:00"
+        cur_end = (today + dt.timedelta(days=20)).isoformat() + " 00:00:00"
+        bill = {
+            "summary": {"json": {"data": {"TotalCredits": 100, "CreditGroups": [
+                {"CycleTotalCapacity": 100, "CycleRemainCapacity": 100,
+                 "CycleUsedCapacity": 0}]}}},
+            "free": {"json": {"data": {"Accounts": [
+                {"CycleStartTime": "2026-10-01 00:00:00", "CycleEndTime": old_end,
+                 "CycleCapacityRemainPrecise": 0},
+                {"CycleStartTime": current, "CycleEndTime": cur_end,
+                 "CycleCapacityRemainPrecise": 100},
+            ]}}},
+            "paid": {"json": {"data": {"Accounts": []}}},
+            "usage": {"json": {"data": {"data": [], "total": 0}}},
+            "identity": {"json": {"data": {"accounts": []}}},
+        }
+        out = A.AccountService._map(svc, bill)
+        self.assertEqual(out["cloud"]["cycleStartText"], current[:10])
+        self.assertEqual(out["cloud"]["cycleEndText"], cur_end[:10])
+
 
 class PurgeCookiesTest(unittest.TestCase):
     def test_purges_only_login_domains(self):

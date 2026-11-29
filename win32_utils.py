@@ -36,11 +36,14 @@ KEEP_VISIBLE_X = 160     # 水平方向至少保留这么宽在屏幕内，避�
 KEEP_VISIBLE_Y = 48      # 垂直方向至少保留标题栏高度
 
 GWL_STYLE = -16
+GWL_EXSTYLE = -20
 GWL_WNDPROC = -4
 WS_THICKFRAME = 0x00040000
 WS_MAXIMIZEBOX = 0x00010000
 WS_CAPTION = 0x00C00000
 WS_SYSMENU = 0x00080000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
 WM_NCCALCSIZE = 0x0083
 
 LRESULT = ctypes.c_ssize_t
@@ -248,6 +251,54 @@ def strip_nonclient(hwnd):
             _log("round_corners: ok")
     except Exception as e:
         _log(f"strip_nonclient error: {e}")
+
+
+def set_taskbar_button(hwnd, show=True):
+    """强制窗口在任务栏上的显示策略。
+
+    WinForms 的 ShowInTaskbar 会受窗口创建方式、owner、DPI 和 Windows 版本影响，
+    同一份代码在不同机器上会出现"有时有任务栏按钮、有时没有"。这里直接改
+    WS_EX_APPWINDOW / WS_EX_TOOLWINDOW，让结果在所有机器上一致：
+
+    - show=True  ：小窗固定占任务栏（APPWINDOW）
+    - show=False ：迷你条/登录窗不占任务栏（TOOLWINDOW）
+
+    改完必须 SWP_FRAMECHANGED，Shell 才会重新评估任务栏按钮。
+    """
+    if not hwnd:
+        return False
+    try:
+        try:
+            user32.GetWindowLongPtrW.restype = ctypes.c_void_p
+            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            getter = user32.GetWindowLongPtrW
+            setter = user32.SetWindowLongPtrW
+        except Exception:
+            getter = user32.GetWindowLongW
+            setter = user32.SetWindowLongW
+
+        old = getter(hwnd, GWL_EXSTYLE)
+        old = int(old) if old is not None else 0
+        if show:
+            want = (old | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+        else:
+            want = (old | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        if want != old:
+            if setter is user32.SetWindowLongPtrW:
+                setter(hwnd, GWL_EXSTYLE, ctypes.c_void_p(want))
+            else:
+                setter(hwnd, GWL_EXSTYLE, want)
+            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                                | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+            _log("taskbar button %s: exstyle %s -> %s"
+                 % ("on" if show else "off", hex(old), hex(want)))
+        return True
+    except Exception as e:
+        _log(f"set_taskbar_button error: {e}")
+        return False
 
 
 def enable_snap_support(hwnd):

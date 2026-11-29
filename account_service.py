@@ -60,52 +60,82 @@ CONSOLE_CHECK = "/console/accounts"
 
 SYNC_JS = r"""
 (async () => {
-  const post = async (p, body) => {
-    const r = await fetch(p, { method: 'POST', credentials: 'include',
-      headers: { 'content-type': 'application/json', accept: 'application/json', 'x-client-platform': 'web' },
-      body: JSON.stringify(body || {}) });
-    let j = null;
-    try { j = await r.json(); } catch (e) {}
-    return { status: r.status, json: j };
+  // 每个请求都有超时：网络卡住时不要让 Python 侧干等 45 秒。
+  const req = async (p, opt, ms) => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms || 15000);
+    try {
+      const r = await fetch(p, Object.assign({ credentials: 'include' }, opt || {}, { signal: ctl.signal }));
+      let j = null;
+      try { j = await r.json(); } catch (e) {}
+      return { status: r.status, json: j };
+    } finally {
+      clearTimeout(timer);
+    }
   };
+  const post = (p, body, ms) => req(p, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json', 'x-client-platform': 'web' },
+    body: JSON.stringify(body || {}),
+  }, ms);
   const pad = n => String(n).padStart(2, '0');
   const ds = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   const now = new Date();
   const today = ds(now);
   const out = { at: Date.now(), href: location.href };
   try {
-    out.summary = await post('/billing/meter/get-user-resource-summary', {});
+    // 汇总、逐笔、身份互不依赖：并行起跑，少等两个往返。
+    // 免费包/付费包需要 summary 里的 PackageCodes，等汇总回来再并行。
+    const summaryP = post('/billing/meter/get-user-resource-summary', {});
+    const identityP = req('/console/accounts', { headers: { accept: 'application/json' } })
+      .then(r => r.json).catch(() => null);
+
+    const usageP = (async () => {
+      // 增量扫描：起始日由 Python 根据缓存里最新一天推算（见 _usage_since）
+      const from = (window.__wbSince) || ds(new Date(now.getTime() - 29 * 86400000));
+      // 逐页取全（此前只取第 1 页，导致日历只剩两天数据）。
+      // 每页 500、最多 40 页（=2 万条）：重度账号也能拉完一个完整窗口；
+      // 真正超预算时记一个 truncated，Python 侧会写日志而不是静默少算。
+      let page = 1, all = [], total = 0;
+      while (page <= 40) {
+        const r = await post('/billing/meter/get-user-request-usage', {
+          startTime: from + ' 00:00:00', endTime: today + ' 23:59:59',
+          pageNum: page, pageSize: 500 });
+        if (r.status !== 200) {
+          return { status: r.status, json: r.json, rows: all, total: total, failed: true };
+        }
+        const dd = (r.json && r.json.data) || {};
+        total = dd.total || 0;
+        all = all.concat(dd.data || []);
+        if (all.length >= total) break;
+        page += 1;
+      }
+      return { status: 200, json: { data: { data: all, total: total } },
+               rows: all.length, total: total };
+    })();
+
+    out.summary = await summaryP;
     const sm = (out.summary.json && out.summary.json.data) || {};
     const codes = (sm.Packages || []).map(p => p.PackageCode).filter(Boolean);
-    out.free = await post('/billing/meter/get-user-resource-free-packages', {
-      PageNumber: 1, PageSize: 200, Status: [0],
-      SlicePeriodStartTime: today + ' 00:00:00', SlicePeriodEndTime: today + ' 23:59:59',
-      PackageCodes: codes });
-    out.paid = await post('/billing/meter/get-user-resource-paid-packages', {
-      PageNumber: 1, PageSize: 20, Status: [0, 3], PackageCodes: codes, NeedRenewInfo: true });
-    // 增量扫描：起始日由 Python 根据缓存里最新一天推算（见 _usage_since）
-    const from = (window.__wbSince) || ds(new Date(now.getTime() - 29 * 86400000));
-    // 逐页取全（此前只取第 1 页，导致日历只剩两天数据）。
-    // 每页 500、最多 40 页（=2 万条）：重度账号也能拉完一个完整窗口；
-    // 真正超预算时记一个 truncated，Python 侧会写日志而不是静默少算。
-    let page = 1, all = [], total = 0;
-    do {
-      const r = await post('/billing/meter/get-user-request-usage', {
-        startTime: from + ' 00:00:00', endTime: today + ' 23:59:59',
-        pageNum: page, pageSize: 500 });
-      const dd = (r.json && r.json.data) || {};
-      total = dd.total || 0;
-      all = all.concat(dd.data || []);
-      page += 1;
-    } while (all.length < total && page <= 40);
-    out.usage = { status: 200, json: { data: { data: all, total: total } } };
-    out.usageTotal = total;
-    out.usageTruncated = total > all.length;
-    try {
-      const ra = await fetch('/console/accounts', { credentials: 'include', headers: { accept: 'application/json' } });
-      out.identity = await ra.json();
-    } catch (e) { out.identity = null; }
+    const [free, paid] = await Promise.all([
+      post('/billing/meter/get-user-resource-free-packages', {
+        PageNumber: 1, PageSize: 200, Status: [0],
+        SlicePeriodStartTime: today + ' 00:00:00', SlicePeriodEndTime: today + ' 23:59:59',
+        PackageCodes: codes }),
+      post('/billing/meter/get-user-resource-paid-packages', {
+        PageNumber: 1, PageSize: 20, Status: [0, 3], PackageCodes: codes, NeedRenewInfo: true }),
+    ]);
+    out.free = free;
+    out.paid = paid;
+
+    const usage = await usageP;
+    out.usage = usage;
+    out.usageTotal = usage.total || 0;
+    out.usageTruncated = (usage.total || 0) > (usage.rows || 0);
+    out.usageFailed = !!usage.failed;
+    out.identity = await identityP;
     out.ok = out.summary.status === 200 && !!(out.summary.json && out.summary.json.data);
+    if (out.usageFailed) out.error = 'usage status=' + usage.status;
   } catch (e) {
     out.error = String(e).slice(0, 200);
     out.ok = false;
@@ -146,7 +176,7 @@ def _left_text(expire_utc):
     return "%d小时" % max(1, int(left // 3600))
 
 
-def _cookie_diag():
+def _cookie_diag(win=None):
     """同步判定过期时打一条：本地 Cookie 到底还在不在、什么时候到期。
 
     光看"401"分不清两种完全不同的故障：Cookie 还在且没过期 → 服务端不认了（被踢 /
@@ -157,6 +187,39 @@ def _cookie_diag():
     "?"：诊断不能把 sync 的失败路径再抛一次，否则"同步失败"会变成"程序崩了"。
     immutable=1 让 SQLite 不理会 WebView2 持有的排他锁，代价是可能读到稍旧的一版。
     """
+    # 优先用 WebView2 自己报告的 Cookie：SQLite 库运行时被独占，
+    # 旧实现在每台机器上都只能得到 "unable to open database file"。
+    if win is not None:
+        try:
+            from email.utils import parsedate_to_datetime
+            got = {}
+            for c in (win.get_cookies() or []):
+                for name, m in c.items():
+                    if str(name) not in ("session", "KEYCLOAK_SESSION"):
+                        continue
+                    exp = 0
+                    try:
+                        d = parsedate_to_datetime(str(m.get("expires") or ""))
+                        exp = d.timestamp() if d else 0
+                    except Exception:
+                        exp = 0
+                    got[str(name)] = exp
+            if got:
+                parts = []
+                for name in ("session", "KEYCLOAK_SESSION"):
+                    if name not in got:
+                        parts.append("%s=缺失" % name)
+                    else:
+                        left = got[name] - time.time()
+                        parts.append("%s=%s" % (
+                            name, "session" if not got[name] else
+                            ("已过期" if left <= 0 else
+                             ("%d天" % int(left // 86400) if left > 86400
+                              else "%d小时" % max(1, int(left // 3600))))))
+                return "cookies " + " ".join(parts)
+        except Exception as e:
+            return "cookies=? (webview: %s)" % str(e)[:40]
+
     try:
         import sqlite3
         import urllib.parse
@@ -292,7 +355,11 @@ class AccountService:
         # 会话过期时通知桌面端自动弹登录窗。没有这个回调就退回"顶部提示 + 用户自己点"。
         # _expired_notified 保证一次过期只弹一次，同步成功后复位。
         self.on_expired = None
+        self.on_synced = None            # 同步成功：让所有窗口立刻刷新
+        self.on_status = None            # 状态变化：只更新状态条，不重拉 1500 条明细
+        self.on_login_detected = None    # 扫码成功、准备同步：给用户一个进度提示
         self._expired_notified = False
+        self._cookie_lock = threading.Lock()
         self.state = {
             "status": "disconnected",   # disconnected | logining | connected | expired | error
             "user": None,
@@ -308,6 +375,8 @@ class AccountService:
             "usageBase": [],
             "lastSync": None,
             "lastError": None,
+            # 服务端 session Cookie 的到期时间（只用于界面提醒，不参与鉴权）
+            "sessionExpiresAt": None,
             # 接口可能被服务端改掉：非登录类失败连续多次就置位，界面提示"先看看有没有新版本"。
             # 单次失败只当网络抖动，连续 3 次才下结论。
             "failStreak": 0,
@@ -327,7 +396,7 @@ class AccountService:
             d = fsutil.load_json(CACHE)
             if d is None:
                 raise FileNotFoundError(CACHE)
-            for k in ("status", "user", "cloud", "packages", "daily", "cloudWeek", "cloudModels", "cloudClients", "clientSeeded", "usageRows", "usageBase", "lastSync", "interval", "origin", "autoLogin"):
+            for k in ("status", "user", "cloud", "packages", "daily", "cloudWeek", "cloudModels", "cloudClients", "clientSeeded", "usageRows", "usageBase", "lastSync", "sessionExpiresAt", "interval", "origin", "autoLogin"):
                 if k in d:
                     self.state[k] = d[k]
             self.interval_min = 60 if d.get("interval") is None else max(0, int(d.get("interval")))
@@ -338,7 +407,7 @@ class AccountService:
         try:
             # 原子写：这个文件上百 KB，直接 open(w) 截断再写，别的线程读到半截会解析失败
             fsutil.save_json(CACHE, {k: self.state[k] for k in
-                           ("status", "user", "cloud", "packages", "daily", "cloudWeek", "cloudModels", "cloudClients", "clientSeeded", "usageRows", "usageBase", "lastSync", "interval", "origin", "autoLogin")},
+                           ("status", "user", "cloud", "packages", "daily", "cloudWeek", "cloudModels", "cloudClients", "clientSeeded", "usageRows", "usageBase", "lastSync", "sessionExpiresAt", "interval", "origin", "autoLogin")},
                            indent=2)
         except Exception:
             pass
@@ -376,6 +445,7 @@ class AccountService:
             with self.lock:
                 self.state["status"] = "logining"
                 self.state["autoLogin"] = True     # 用户主动登录 → 恢复开机自动回填
+            self._fire_status()
             threading.Thread(target=self._watch_login, args=(gen,), daemon=True).start()
             return {"ok": True}
         except Exception as e:
@@ -389,8 +459,10 @@ class AccountService:
         # 用户主动取消时不要把 UI 永远卡在“等待登录”；
         # 已有云端数据时保持原状态，没有时回到未连接。
         with self.lock:
-            if self.state.get("status") == "logining" and not self.state.get("cloud"):
-                self.state["status"] = "disconnected"
+            if self.state.get("status") == "logining":
+                # 有云端缓存时回到 connected，别把界面永远卡在"等待登录"
+                self.state["status"] = "connected" if self.state.get("cloud") else "disconnected"
+        self._fire_status()
         _log("login cancelled by user")
 
     def _install_hook(self):
@@ -413,22 +485,28 @@ class AccountService:
         except Exception:
             pass
 
-    def _watch_login(self, gen=None, timeout=900):
+    def _watch_login(self, gen=None, timeout=14400):
         """不打断用户当前页面：只检测当前页所在域的登录状态；
         同步阶段再自动切到有会话的那个域。
 
         gen：本线程属于哪一代登录会话。每轮开头先核对自己是否已被新会话取代，
         过期立刻退出 —— 否则同一时间会有多个 watcher 一起探活、一起抢窗口。
+
+        速度：登录页只做一次 POST，轮询从 5 秒降到 1.2 秒；超过 90 秒没变化就
+        退到 2.5 秒，避免用户把窗口晾在那里时白打请求。
         """
         if gen is None:
             gen = self._login_gen
         deadline = time.time() + timeout
+        started = time.time()
+        detected = False
         try:
             while time.time() < deadline and not self._stop:
                 if gen != self._login_gen:
                     _log("watch login: 已有新的登录会话，本线程退出")
                     return
-                time.sleep(5)
+                elapsed = time.time() - started
+                time.sleep(1.2 if elapsed < 90 else (2.5 if elapsed < 900 else 10.0))
                 self._install_hook()
                 st = self._console_status()
                 if st != self._last_check:
@@ -436,48 +514,59 @@ class AccountService:
                     _log(f"watch console={st} href={self._href()}")
                 if st == 200:
                     _log("login detected (billing 200)")
-                    # 同步会把页面导航到 /profile/plans-usage。窗口还开着的话，
-                    # 用户看到的就是"刚授权完，页面又刷了一次" —— 先收起再做，失败再放出来。
-                    hidden = False
-                    try:
-                        self.win.hide()
-                        hidden = True
-                    except Exception:
-                        pass
-                    # 后台定时同步可能正占着 _sync_lock：这时 sync() 立刻返回 busy。
-                    # 以前把 busy 当成"登录失败"，窗口不关、状态卡在等待登录，
-                    # 用户看到的只是"扫了码没反应"，只能大退重来。
+                    # 关键顺序：先告诉界面"登录成功、正在同步"，再留窗同步；
+                    # 同步成功才隐藏窗口。以前是先 hide() 再同步，用户看到窗没了、
+                    # 界面却要等 7-8 秒才更新，很像"扫码没成功"。
+                    if not detected:
+                        detected = True
+                        try:
+                            if self.on_login_detected:
+                                self.on_login_detected()
+                        except Exception as e:
+                            _log(f"on_login_detected failed: {e}")
                     res = None
-                    for _ in range(8):
+                    for _ in range(10):
                         # force_nav=True：这一刻页面还停在 /login，必须允许导航到 /profile，
                         # 否则 billing 接口不认这个会话（扫码成功后唯一需要强制导航的地方）。
-                        res = self.sync(force_nav=True)
+                        res = self.sync(force_nav=True, wait=8)
                         if res.get("ok"):
+                            try:
+                                self.win.hide()
+                            except Exception:
+                                pass
                             return
                         if gen != self._login_gen or not self._login_active:
                             _log("login cancelled during sync retry")
                             return
                         if not res.get("busy"):
                             break
-                        _log("sync after login busy, retry in 3s")
-                        time.sleep(3)
+                        _log("sync after login busy, retry in 1.5s")
+                        time.sleep(1.5)
                     _log("sync after login failed: %s" % ((res or {}).get("error") or "unknown"))
-                    if hidden:
-                        try:
-                            self.win.show()
-                        except Exception:
-                            pass
+                    try:
+                        self.win.show()
+                    except Exception:
+                        pass
                     with self.lock:
                         self.state["status"] = "logining"
+                    try:
+                        if self.on_status:
+                            self.on_status(self.meta_snapshot())
+                    except Exception:
+                        pass
             _log("watch timeout")
         finally:
             # 只有当前这一代才有权复位：老线程退出时若把 _login_active 抹成 False，
             # 新一轮登录刚打开就会被后台同步导航走，二维码又被刷掉。
             if gen == self._login_gen:
                 self._login_active = False
+                changed = False
                 with self.lock:
                     if self.state.get("status") == "logining" and not self.state.get("cloud"):
                         self.state["status"] = "disconnected"
+                        changed = True
+                if changed:
+                    self._fire_status()
 
     def _href(self):
         try:
@@ -498,7 +587,14 @@ class AccountService:
             return False
         try:
             self.win.load_url(url)
-            time.sleep(wait)
+            # load_url 只是发起导航；等 loaded 事件比固定睡 4.5 秒快得多。
+            # 测试里的假窗口没有 events，退回一个很小的固定等待。
+            loaded = getattr(getattr(self.win, "events", None), "loaded", None)
+            if loaded is not None and hasattr(loaded, "wait"):
+                loaded.wait(max(0.0, wait))
+            elif wait:
+                time.sleep(min(wait, 1.5))
+            time.sleep(0.12)
             return True
         except Exception as e:
             _log(f"load_url failed: {e}")
@@ -546,13 +642,14 @@ class AccountService:
         返回 200 说明会话可用于 billing 接口（登录页会返回 401）。"""
         if not self.win:
             return -1
-        js = ("fetch('/billing/meter/get-user-resource-summary',{method:'POST',credentials:'include',"
+        js = ("window.__wbC=0;"
+              "fetch('/billing/meter/get-user-resource-summary',{method:'POST',credentials:'include',"
               "headers:{'content-type':'application/json',accept:'application/json','x-client-platform':'web'},"
               "body:'{}'}).then(r=>{window.__wbC=r.status;return r.status}).catch(()=>{window.__wbC=-1;return -1})")
         try:
             self.win.evaluate_js(js)
-            for _ in range(10):
-                time.sleep(0.25)
+            for _ in range(18):
+                time.sleep(0.1)
                 v = self.win.evaluate_js("window.__wbC||0")
                 if v:
                     return int(v)
@@ -580,40 +677,177 @@ class AccountService:
                     continue
         return None
 
-    def save_session(self):
-        """把登录 Cookie 加密存到本地（仅开发态）。
-
-        生产态不开 CDP，拿不到 Cookie 也没关系：WebView2 profile 本身就是持久化的
-        （private_mode=False + storage_path），Cookie 由浏览器自己落盘。
-        """
-        if not cdp_enabled():
-            return False
-        ws = self._cdp_ws()
-        if not ws:
-            _log("save_session: no cdp tab")
-            return False
+    @staticmethod
+    def _cookie_expiry_ts(value):
+        """把 Cookie 的 expires（HTTP 日期或 epoch）转成时间戳；失败返回 0。"""
+        if not value:
+            return 0
         try:
-            ws.send(json.dumps({"id": 1, "method": "Network.getAllCookies", "params": {}}))
-            while True:
-                r = json.loads(ws.recv())
-                if r.get("id") == 1:
-                    cookies = (r.get("result") or {}).get("cookies") or []
-                    break
-            keep = [c for c in cookies if any(d in (c.get("domain") or "") for d in COOKIE_DOMAINS)]
-            dpapi.save_json(COOKIE_FILE, {"at": time.time(), "cookies": keep})
-            _log(f"save_session: {len(keep)} cookies")
-            return True
+            return float(value)
+        except (TypeError, ValueError):
+            pass
+        try:
+            s = str(value)
+            # Chromium 对 session cookie 常写 "Mon, 01 Jan 0001"；它不是"已过期"，
+            # 只是没有持久到期时间，恢复时应当照常写入。
+            if "0001" in s:
+                return 0
+            from email.utils import parsedate_to_datetime
+            d = parsedate_to_datetime(s)
+            return d.timestamp() if d else 0
+        except Exception:
+            return 0
+
+    def _cookies_from_window(self):
+        """从当前 WebView2 窗口读 Cookie（不依赖 CDP）。"""
+        if not self.win:
+            return []
+        try:
+            raw = self.win.get_cookies() or []
         except Exception as e:
-            _log(f"save_session error: {e}")
-            return False
-        finally:
+            _log(f"get_cookies failed: {e}")
+            return []
+        out = []
+        for c in raw:
             try:
-                ws.close()
+                items = c.items()
+            except Exception:
+                continue
+            for name, m in items:
+                domain = str(m.get("domain") or "")
+                if not any(d in domain for d in COOKIE_DOMAINS):
+                    continue
+                try:
+                    out.append({
+                        "name": str(name),
+                        "value": m.value,
+                        "domain": domain,
+                        "path": str(m.get("path") or "/"),
+                        "expires": str(m.get("expires") or ""),
+                        "secure": bool(m.get("secure")),
+                        "httpOnly": bool(m.get("httponly")),
+                        "sameSite": str(m.get("samesite") or ""),
+                    })
+                except Exception:
+                    continue
+        return out
+
+    def _note_session_expiry(self, cookies):
+        """记录 session Cookie 的到期时间，供界面提前提醒。"""
+        best = 0
+        for c in cookies:
+            if str(c.get("name") or "") != "session":
+                continue
+            best = max(best, self._cookie_expiry_ts(c.get("expires")))
+        if best:
+            with self.lock:
+                self.state["sessionExpiresAt"] = dt.datetime.fromtimestamp(best).strftime("%Y-%m-%d %H:%M")
+            try:
+                self._save_cache()
             except Exception:
                 pass
+        return best
+
+    def save_session(self):
+        """把登录 Cookie 加密备份到 session.bin。
+
+        生产态不开 CDP 也能保存：WebView2 的 CookieManager 通过 pywebview 的
+        get_cookies() 暴露出来，读到的是当前同源页面的全部 Cookie（含 httpOnly）。
+        这样 profile 被清理、关机时没来得及落盘、或升级后路径变化时，还有一份
+        可恢复的登录态；服务端 7 天硬过期仍然无法绕过。
+        """
+        with self._cookie_lock:
+            if self.state.get("autoLogin") is False:
+                _log("save_session skipped: 已退出登录")
+                return False
+            keep = []
+            if cdp_enabled():
+                ws = self._cdp_ws()
+                if ws:
+                    try:
+                        ws.send(json.dumps({"id": 1, "method": "Network.getAllCookies", "params": {}}))
+                        while True:
+                            r = json.loads(ws.recv())
+                            if r.get("id") == 1:
+                                cookies = (r.get("result") or {}).get("cookies") or []
+                                break
+                        keep = [c for c in cookies
+                                if any(d in (c.get("domain") or "") for d in COOKIE_DOMAINS)]
+                    except Exception as e:
+                        _log(f"save_session cdp error: {e}")
+                    finally:
+                        try:
+                            ws.close()
+                        except Exception:
+                            pass
+            if not keep:
+                keep = self._cookies_from_window()
+            if not keep:
+                _log("save_session: no cookies")
+                return False
+            try:
+                exp = self._note_session_expiry(keep)
+                dpapi.save_json(COOKIE_FILE, {
+                    "at": time.time(), "cookies": keep,
+                    "sessionExpiresAt": self.state.get("sessionExpiresAt"),
+                })
+                _log("save_session: %d cookies, session expires %s"
+                     % (len(keep), self.state.get("sessionExpiresAt") or "unknown"))
+                return True
+            except Exception as e:
+                _log(f"save_session error: {e}")
+                return False
+
+    def _restore_cookies_native(self, cookies):
+        """用 WebView2 CookieManager 回填 Cookie（生产态，无需 CDP 端口）。"""
+        native = getattr(self.win, "native", None) if self.win else None
+        webview = getattr(native, "webview", None) if native else None
+        if not webview:
+            _log("restore_session: WebView2 control unavailable")
+            return False
+        try:
+            from System import Action
+            valid = []
+            now = time.time()
+            for c in cookies:
+                exp = self._cookie_expiry_ts(c.get("expires"))
+                if exp and exp < now:
+                    continue
+                valid.append(c)
+
+            def _add():
+                # CoreWebView2 只能在 UI 线程访问：manager 必须在 Invoke 内部取，
+                # 否则会抛 "CoreWebView2 can only be accessed from the UI thread"。
+                core = webview.CoreWebView2
+                if not core:
+                    return
+                manager = core.CookieManager
+                for c in valid:
+                    try:
+                        ck = manager.CreateCookie(
+                            str(c.get("name") or ""), str(c.get("value") or ""),
+                            str(c.get("domain") or ""), str(c.get("path") or "/"))
+                        if c.get("httpOnly"):
+                            ck.IsHttpOnly = True
+                        if c.get("secure"):
+                            ck.IsSecure = True
+                        manager.AddOrUpdateCookie(ck)
+                    except Exception as e:
+                        _log(f"restore cookie failed: {e}")
+
+            native.Invoke(Action(_add))
+            time.sleep(0.35)
+            _log("restore_session: set %d cookies via WebView2" % len(valid))
+            return bool(valid)
+        except Exception as e:
+            _log(f"restore_session native error: {e}")
+            return False
 
     def restore_session(self):
-        """启动时回填 Cookie；成功后无需再次扫码。"""
+        """启动时回填 Cookie；成功后无需再次扫码。
+
+        只有 profile 里的会话确实失效时才应该调用，避免用旧备份覆盖新 Cookie。
+        """
         if not os.path.exists(COOKIE_FILE):
             return False
         try:
@@ -622,31 +856,35 @@ class AccountService:
         except Exception as e:
             _log(f"restore_session read error: {e}")
             return False
-        ws = self._cdp_ws()
-        if not ws:
-            _log("restore_session: no cdp tab")
+        if not cookies:
             return False
-        n = 0
-        try:
-            for c in cookies:
-                params = {k: c.get(k) for k in
-                          ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "expires")}
-                params = {k: v for k, v in params.items() if v not in (None, "")}
-                if "expires" in params and params["expires"] and params["expires"] < time.time():
-                    continue
-                ws.send(json.dumps({"id": 100 + n, "method": "Network.setCookie", "params": params}))
-                n += 1
-            time.sleep(0.6)
-            _log(f"restore_session: set {n} cookies")
-            return n > 0
-        except Exception as e:
-            _log(f"restore_session error: {e}")
-            return False
-        finally:
+        if cdp_enabled():
+            ws = self._cdp_ws()
+            if not ws:
+                _log("restore_session: no cdp tab")
+                return False
+            n = 0
             try:
-                ws.close()
-            except Exception:
-                pass
+                for c in cookies:
+                    params = {k: c.get(k) for k in
+                              ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "expires")}
+                    params = {k: v for k, v in params.items() if v not in (None, "")}
+                    if params.get("expires") and self._cookie_expiry_ts(params["expires"]) < time.time():
+                        continue
+                    ws.send(json.dumps({"id": 100 + n, "method": "Network.setCookie", "params": params}))
+                    n += 1
+                time.sleep(0.6)
+                _log(f"restore_session: set {n} cookies via CDP")
+                return n > 0
+            except Exception as e:
+                _log(f"restore_session cdp error: {e}")
+                return False
+            finally:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        return self._restore_cookies_native(cookies)
 
     def _sync_cooling(self):
         """距上次成功同步是否还没到间隔。
@@ -687,11 +925,38 @@ class AccountService:
         if self._login_active:
             _log("try_restore skipped: 用户正在扫码登录，别去动他的窗口")
             return False
+        # 备份里记着 session Cookie 的硬到期时间：已经过期就别再拿旧数据装正常，
+        # 直接进过期态并弹一次登录，避免用户盯着几天前的余额。
+        exp_text = self.state.get("sessionExpiresAt")
+        if exp_text:
+            try:
+                exp = dt.datetime.strptime(str(exp_text), "%Y-%m-%d %H:%M")
+                if exp < dt.datetime.now():
+                    with self.lock:
+                        self.state["status"] = "expired"
+                        self.state["lastError"] = "登录会话已过期（服务端 7 天硬过期）"
+                    self._save_cache()
+                    self._fire_status()
+                    if not self._expired_notified and self.on_expired:
+                        self._expired_notified = True
+                        threading.Thread(target=self._fire_expired, daemon=True).start()
+                    _log("try_restore: session expired at %s" % exp_text)
+                    return False
+            except Exception:
+                pass
         time.sleep(2.0)
         # 睡的这 2 秒里用户也可能刚点开登录窗：再确认一次，省得白等 4.5 秒导航
         if self._login_active:
             _log("try_restore skipped: 用户刚打开登录窗")
             return False
+        # profile 被清理、关机太急没落盘、或升级换了 UserDataFolder 时，
+        # 先回填上一次同步成功时备份的 Cookie。只有没有备份/开发态 CDP 才跳过。
+        # 这一步不依赖当前页面是否已加载，CookieManager 可以直接写域 Cookie。
+        if not cdp_enabled() and os.path.exists(COOKIE_FILE):
+            self.restore_session()
+            if self._login_active:
+                _log("try_restore aborted after cookie restore")
+                return False
         # 冷却期内一次网络请求都不打 —— 那就连页面都不用导。
         # 以前是先 sleep 2s + 导航 /app 等 3.5s，才来判断冷却，启动白等 5.5 秒。
         # 但"上次判定已过期"必须例外：轮询已经跳过 expired 不再重试，这里再按冷却跳过，
@@ -708,19 +973,30 @@ class AccountService:
 
         # 需要同步：直接导到 profile 页。billing 接口要的就是"页面刚加载过这里"，
         # 以前先导 /app 再导这里，等于多等一次整页加载。
-        self._nav(ORIGINS[0] + PROFILE_PATH, wait=4.5)
+        self._nav(ORIGINS[0] + PROFILE_PATH, wait=6.0)
         if self._login_active:
             _log("try_restore aborted: 用户开始扫码登录")
             return False
-        if cdp_enabled() and os.path.exists(COOKIE_FILE):
+        # profile 里的 Cookie 可能因为关机太急/升级/清理而没落盘；
+        # 只有现场探测确实失效时才用 session.bin 覆盖，避免拿旧备份盖掉新会话。
+        if os.path.exists(COOKIE_FILE) and self._console_status() in (401, 403):
+            _log("try_restore: profile session invalid, trying session.bin")
+            if self.restore_session():
+                self._nav(ORIGINS[0] + PROFILE_PATH, wait=5.0)
+        elif cdp_enabled() and os.path.exists(COOKIE_FILE):
             self.restore_session()
-        res = self.sync()
-        _log(f"try_restore sync ok={res.get('ok')}")
+
+        res = self.sync(wait=6)
+        if res.get("busy"):
+            _log("try_restore: sync busy, retry in 1.5s")
+            time.sleep(1.5)
+            res = self.sync(wait=4)
+        _log(f"try_restore sync ok={res.get('ok')} error={res.get('error') or ''}")
         return bool(res.get("ok"))
 
     # ---------------- 同步 ----------------
 
-    def sync(self, force_nav=False):
+    def sync(self, force_nav=False, wait=0):
         if not self.win:
             return {"ok": False, "error": "no window"}
         # 扫码期间后台同步一律让路：页面停在 /login，任何导航都会把二维码刷掉，
@@ -730,9 +1006,16 @@ class AccountService:
         if self._login_active and not force_nav:
             return {"ok": False, "error": "正在扫码登录，完成后会自动同步",
                     "state": self.snapshot(), "login": True}
-        if not self._sync_lock.acquire(blocking=False):
-            return {"ok": False, "state": self.snapshot(), "busy": True}
+        try:
+            got = (self._sync_lock.acquire(timeout=max(0.0, float(wait)))
+                   if wait and float(wait) > 0 else self._sync_lock.acquire(blocking=False))
+        except Exception:
+            got = self._sync_lock.acquire(blocking=False)
+        if not got:
+            _log("sync skipped: another sync/checkin/task is holding the page lock")
+            return {"ok": False, "state": self.snapshot(), "busy": True, "retryAfter": 2}
         self._syncing = True
+        t0 = time.time()
         try:
             bill = None
             last_err = ""
@@ -754,9 +1037,9 @@ class AccountService:
                     need_nav = ((attempt > 0) or (not self._on_origin(origin))
                                 or ("/login" in self._href()))
                     if need_nav:
-                        self._nav(origin + PROFILE_PATH, wait=4.5, force=force_nav)
+                        self._nav(origin + PROFILE_PATH, wait=6.0, force=force_nav)
                     else:
-                        time.sleep(1.2)
+                        time.sleep(0.15)
 
                     since = self._usage_since()
                     self.win.evaluate_js("window.__wbBill=null; window.__wbSince=%s;" % json.dumps(since))
@@ -785,6 +1068,9 @@ class AccountService:
                 raise RuntimeError(last_err or "接口未返回数据")
 
             _probe_sources(bill)
+            if bill.get("usageFailed"):
+                _log("sync: usage request failed (%s), using cached rows if any"
+                     % (bill.get("error") or "unknown"))
             if bill.get("usageTruncated"):
                 _log("sync: usage rows truncated at page limit 40x500 (超重账号)")
             mapped = self._map(bill, self.state.get("usageBase") or self.state.get("usageRows") or [])
@@ -844,8 +1130,11 @@ class AccountService:
             _clear_logout_marker()
             self._save_cache()
             threading.Thread(target=self.save_session, daemon=True).start()
+            threading.Thread(target=self._fire_status, daemon=True).start()
+            threading.Thread(target=self._fire_synced, daemon=True).start()
             _log(f"sync ok available={mapped['cloud'].get('available')} "
-                 f"groups={len(mapped['packages'])} daily={len(mapped['daily'])}")
+                 f"groups={len(mapped['packages'])} daily={len(mapped['daily'])} "
+                 f"took={time.time() - t0:.1f}s")
             return {"ok": True, "state": self.snapshot()}
         except Exception as e:
             msg = str(e)
@@ -872,13 +1161,15 @@ class AccountService:
                     # 连续 3 次非登录类失败，就在界面上提示去检查版本，别让人一直重试。
                     self.state["suspect"] = streak >= 3
             self._save_cache()
-            _log(f"sync failed ({'auth' if auth_like else 'transient'}): {e}")
+            threading.Thread(target=self._fire_status, daemon=True).start()
+            _log(f"sync failed ({'auth' if auth_like else 'transient'}, "
+                 f"{time.time() - t0:.1f}s): {e}")
             if auth_like:
                 # 光看"401"分不清两种完全不同的故障：
                 #   Cookie 还在且没过期 → 服务端不认了（被踢 / 风控），只能重扫；
                 #   Cookie 没了或已过期 → profile 没落盘（storage_path 不对 / 被清理），重扫也可能反复。
                 # 这行日志就是给下一次排障用的，所以必须无条件打印，且绝不能抛异常。
-                _log("sync auth diag: " + _cookie_diag())
+                _log("sync auth diag: " + _cookie_diag(self.win))
             # 过期就主动弹登录窗：一次过期只弹一次，同步成功后在上面复位。
             # 注意必须放在 self.lock 之外 —— open_login 自己也要拿这把锁。
             # 扫码后的 force_nav 同步失败时不要再弹登录窗：
@@ -892,11 +1183,69 @@ class AccountService:
             self._syncing = False
             self._sync_lock.release()
 
+    def revalidate(self):
+        """签到/任务接口报 401 时做一次真实复核，避免误判或静默过期。
+
+        返回 True 表示会话仍然可用；False 表示已确认失效（会触发一次 on_expired）。
+        只发一次只读 summary，不写任何数据。
+        """
+        if self._login_active or not self.win:
+            return bool(self.state.get("status") == "connected")
+        st = self._console_status()
+        if st in (401, 403):
+            with self.lock:
+                self.state["status"] = "expired"
+                self.state["lastError"] = "登录已过期（HTTP %s）" % st
+            self._save_cache()
+            threading.Thread(target=self._fire_status, daemon=True).start()
+            if not self._expired_notified and self.on_expired:
+                self._expired_notified = True
+                threading.Thread(target=self._fire_expired, daemon=True).start()
+            _log("revalidate -> expired (confirmed %s)" % st)
+            return False
+        if st == 200:
+            with self.lock:
+                if self.state.get("status") == "expired":
+                    self.state["status"] = "connected"
+                    self.state["lastError"] = None
+            return True
+        return bool(self.state.get("status") == "connected")
+
     def _fire_expired(self):
         try:
             self.on_expired()
         except Exception as e:
             _log(f"on_expired callback failed: {e}")
+
+    def _fire_synced(self):
+        try:
+            if self.on_synced:
+                self.on_synced()
+        except Exception as e:
+            _log(f"on_synced callback failed: {e}")
+
+    def _fire_status(self):
+        try:
+            if self.on_status:
+                self.on_status(self.meta_snapshot())
+        except Exception as e:
+            _log(f"on_status callback failed: {e}")
+
+    def meta_snapshot(self):
+        """轻量状态：前端轮询只拿这几个字段，不重复搬 1500 条 usageRows。"""
+        with self.lock:
+            return {
+                "status": self.state.get("status"),
+                "lastSync": self.state.get("lastSync"),
+                "lastError": self.state.get("lastError"),
+                "softFail": self.state.get("softFail"),
+                "suspect": self.state.get("suspect"),
+                "failStreak": self.state.get("failStreak"),
+                "interval": self.state.get("interval"),
+                "autoLogin": self.state.get("autoLogin"),
+                "sessionExpiresAt": self.state.get("sessionExpiresAt"),
+                "busy": self._syncing,
+            }
 
     def _usage_since(self):
         """增量扫描起点（保护账号，避免每次都全量拉 30 天）。
@@ -945,24 +1294,46 @@ class AccountService:
         total = sum(p["total"] for p in packages) or available
         used = sum(p["used"] for p in packages)
 
-        # 有效期：仍有余额的积分包里最早的到期时间（最先过期的最该关注）
+        # 有效期：仍有余额的积分包里最早的到期时间（最先过期的最该关注）。
+        # 周期起点不能简单取所有包的最小值：套餐会同时带回上一周期的旧包，
+        # 取 min 会把对账窗口拉回上一周期，界面就会显示"逐笔与已用差 340%"这种假告警。
         expiries, starts = [], []
+        active_starts, active_ends = [], []
+        today_iso = dt.date.today().isoformat()
         for src in (bill.get("free"), bill.get("paid")):
             accs = (((src or {}).get("json") or {}).get("data") or {}).get("Accounts") or []
             for a in accs:
                 remain = _num(a.get("CycleCapacityRemainPrecise")
                               or a.get("CycleCapacityRemain")
                               or a.get("CapacityRemain") or 0)
-                # 已用尽的包也要算进周期起点：它们的消耗已经
-                # 计入 used，跳过它们会让对账窗口偏晚。
-                if a.get("CycleStartTime"):
-                    starts.append(str(a["CycleStartTime"]))
+                capacity = _num(a.get("CycleTotalCapacity") or a.get("CycleCapacity") or 0)
+                start = str(a.get("CycleStartTime") or "")[:19]
+                end = str(a.get("CycleEndTime") or "")[:19]
+                if start:
+                    starts.append(start)
+                # 只把"今天仍在有效期内"的包算进当前周期：
+                # end 为空视为长期有效；end 已过则属于上一周期。
+                if start and start[:10] > today_iso:
+                    continue
+                if end and end[:10] < today_iso:
+                    continue
+                # 没有结束时间的包视为当前周期（可能已经用尽，但仍参与周期起点）；
+                # 有结束时间且今天已过的包才是上一周期，必须排除。
+                # 否则两周期的包混在一起，对账窗口会凭空多出 300%+。
+                if remain > 0 or capacity > 0 or not end:
+                    if start:
+                        active_starts.append(start)
+                    if end:
+                        active_ends.append(end)
                 if remain <= 0:
                     continue
-                if a.get("CycleEndTime"):
-                    expiries.append(str(a["CycleEndTime"]))
+                if end and end[:10] >= today_iso:
+                    expiries.append(end)
         expire_at = min(expiries) if expiries else ""
-        cycle_start = min(starts)[:10] if starts else ""
+        # 当前周期取有效包里最早的起点（套餐基础包通常最早；后买的加量包不会把窗口拉晚）。
+        cycle_start = (min(active_starts) if active_starts
+                       else (min(starts) if starts else ""))[:10]
+        cycle_end = (max(active_ends) if active_ends else "")[:10]
 
         # ---- 逐笔：归一化 + 与缓存合并 ----
         # 增量扫描只拉"上次之后"的窗口，因此必须把新数据并进缓存，否则视图会缺历史。
@@ -1010,6 +1381,22 @@ class AccountService:
         cutoff = (dt.date.today() - dt.timedelta(days=29)).isoformat()
         rows_all = [v for v in merged.values() if str(v.get("requestTime") or "")[:10] >= cutoff]
         rows_all.sort(key=lambda x: x["requestTime"], reverse=True)
+
+        # 服务端可能同时带回上一周期和本周期的积分包。若只按最早起点算，
+        # 会把上一周期的消耗算进"本周期逐笔"，对账差额虚高数倍。
+        # 用账号自报的 used 反推：哪个起点之后的逐笔合计最接近 used，哪个就是当前周期。
+        candidates = sorted(set(active_starts))
+        if used > 0 and len(candidates) > 1:
+            def _sum_since(start):
+                d = start[:10]
+                return sum(_num(r.get("credit")) for r in rows_all
+                           if str(r.get("requestTime") or "")[:10] >= d)
+            best = min(candidates, key=lambda s: abs(_sum_since(s) - used))
+            if best[:10] != cycle_start:
+                _log("cycle start refined: %s -> %s (candidates=%d: %s used=%.2f)"
+                     % (cycle_start, best[:10], len(candidates),
+                        ",".join(c[:10] for c in candidates[-8:]), used))
+                cycle_start = best[:10]
 
         # 聚合一律用全量。以前先把 rows 截断到 1500 条再算 daily，
         # 重度账号第 30 天那一头会被静默砍掉，日历/趋势与"已用"永远对不上。
@@ -1126,6 +1513,19 @@ class AccountService:
         rows_sum = round(sum(_num(r.get("credit")) for r in rows_cycle), 2)
         drift = round(rows_sum - used, 2) if used > 0 else 0.0
         drift_pct = round(drift / used, 4) if used > 0 else 0.0
+        # 逐笔接口默认只拉最近 29 天；周期起点更早时，逐笔必然覆盖不全，
+        # 此时不能拿它和"云端已用"对账，界面也不该展示差额。
+        coverage_start = (dt.date.today() - dt.timedelta(days=29)).isoformat()
+        coverage_complete = bool(cycle_from and cycle_from >= coverage_start)
+        reconcile = {
+            "used": round(used, 2),
+            "rowsSum": rows_sum,
+            "drift": drift,
+            "driftPct": drift_pct,
+            "cycleStart": cycle_from,
+            "coverageStart": coverage_start,
+            "coverageComplete": coverage_complete,
+        }
 
         # 云端返回的到底是"逐笔调用"还是"聚合后的计费记录"？
         # 实测 10-21 起全部落在 5 分钟整点上（秒=00 且分钟是 5 的倍数），
@@ -1165,7 +1565,8 @@ class AccountService:
                 "cycleRows": len(rows_cycle),
                 "expireAtText": _date(expire_at),
                 "cycleStartText": cycle_start,
-                "cycleEndText": "",
+                "cycleEndText": cycle_end,
+                "reconcile": reconcile,
                 "source": "billing/meter",
             },
             "packages": packages,
@@ -1220,6 +1621,7 @@ class AccountService:
         with self.lock:
             self.state["interval"] = self.interval_min
         self._save_cache()
+        self._fire_status()
         return {"ok": True, "interval": self.interval_min}
 
     def logout(self):
@@ -1237,25 +1639,30 @@ class AccountService:
                                    # usageRows 也要清：否则退出登录后流水页还挂着上一个账号的逐笔记录
                                    "usageRows": [],
                                    "usageBase": [],
-                                   "lastSync": None, "lastError": None, "autoLogin": False})
+                                   "lastSync": None, "lastError": None,
+                                   "sessionExpiresAt": None, "autoLogin": False})
                 keep = {k: self.state[k] for k in ("interval", "autoLogin")}
-            try:
-                if os.path.exists(COOKIE_FILE):
-                    os.remove(COOKIE_FILE)
-                    _log("logout: session.bin removed")
-            except Exception as e:
-                _log(f"logout: remove session failed {e}")
-            try:
-                with open(LOGOUT_MARKER, "w", encoding="utf-8") as f:
-                    f.write("1")
-            except Exception as e:
-                _log(f"logout: write marker failed {e}")
+            # 与同步完成后的 save_session 线程互斥：否则刚删掉的 session.bin
+            # 可能被后台线程重新写回来。
+            with self._cookie_lock:
+                try:
+                    if os.path.exists(COOKIE_FILE):
+                        os.remove(COOKIE_FILE)
+                        _log("logout: session.bin removed")
+                except Exception as e:
+                    _log(f"logout: remove session failed {e}")
+                try:
+                    with open(LOGOUT_MARKER, "w", encoding="utf-8") as f:
+                        f.write("1")
+                except Exception as e:
+                    _log(f"logout: write marker failed {e}")
             # 缓存只留设置项，账号数据不留在磁盘上。
             try:
                 fsutil.save_json(CACHE, keep, indent=2)
             except Exception as e:
                 _log(f"logout: write cache failed {e}")
             self._clear_profile_cookies()
+            self._fire_status()
             return {"ok": True}
         finally:
             if got:

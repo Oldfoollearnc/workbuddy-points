@@ -8,11 +8,20 @@ tag 用来区分是哪个模块写的，省掉每个调用点自己拼前缀。
 """
 import datetime as dt
 import os
+import threading
 
 LIMIT = 2 * 1024 * 1024     # 单个日志文件上限 2MB
+# 多个线程（tray / usage / account / checkin）同时写日志时，轮转和追加必须串行，
+# 否则会出现一行被另一行截断、日志文件刚好在轮转时丢字。
+_LOCK = threading.Lock()
 
 
 def log(path, msg, tag=""):
+    with _LOCK:
+        _log_unlocked(path, msg, tag)
+
+
+def _log_unlocked(path, msg, tag=""):
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         try:

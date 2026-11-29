@@ -72,6 +72,7 @@ ID_AUTOSTART = 6
 ID_SETTINGS = 7
 ID_INFO = 9          # 只读信息行（保留编号，不能与 ID_UPDATE=8 相同）
 ID_UPDATE = 8
+ID_MINI = 10         # 迷你条
 
 # 菜单尺寸（逻辑像素；进程 DPI 无关，和界面 1:1 对应）
 MENU_W = 158        # 比原来小一圈：9 行压到 178px 高（原来 204）
@@ -398,11 +399,20 @@ class Tray:
             self.log("hotkey registered: Ctrl+Alt+W")
         else:
             self.log("hotkey register failed (可能被占用): err=%s" % ctypes.get_last_error())
-        if user32.RegisterHotKey(self.hwnd, HOTKEY_MINI, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                                 ord("M")):
-            self.log("hotkey registered: Ctrl+Alt+M")
-        else:
-            self.log("mini hotkey register failed: err=%s" % ctypes.get_last_error())
+        # Ctrl+Alt+M 经常被别的程序占用；依次尝试备用组合，保证迷你条有键盘入口。
+        mini_ok = False
+        for mods, vk, name in (
+            (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("M"), "Ctrl+Alt+M"),
+            (MOD_CONTROL | MOD_ALT | 0x0004 | MOD_NOREPEAT, ord("M"), "Ctrl+Alt+Shift+M"),
+            (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("B"), "Ctrl+Alt+B"),
+        ):
+            if user32.RegisterHotKey(self.hwnd, HOTKEY_MINI, mods, vk):
+                self.log("hotkey registered: %s" % name)
+                mini_ok = True
+                break
+        if not mini_ok:
+            self.log("mini hotkey register failed: err=%s（托盘菜单仍可用）"
+                     % ctypes.get_last_error())
 
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -522,6 +532,7 @@ class Tray:
         # 菜单只放操作，不放数据：加了「今日 N 分」那行之后又花又容易被误读成余额
         self._menu_items = [
             (ID_AUTOSTART, ("✓ 开机自启" if auto_on else "开机自启"), None),
+            (ID_MINI, "迷你条", None),
             (ID_UPDATE, "检查更新", None),
             (ID_SETTINGS, "设置", None),
             (0, None, None),
@@ -679,6 +690,7 @@ class Tray:
         if not menu:
             return
         user32.AppendMenuW(menu, MF_STRING, ID_AUTOSTART, "开机自启（切换）")
+        user32.AppendMenuW(menu, MF_STRING, ID_MINI, "迷你条")
         user32.AppendMenuW(menu, MF_STRING, ID_UPDATE, "检查更新")
         user32.AppendMenuW(menu, MF_STRING, ID_SETTINGS, "设置")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
@@ -695,10 +707,12 @@ class Tray:
         self._dispatch(cmd)
 
     def _dispatch(self, cmd):
-        # 菜单只剩四项：自启 / 更新 / 设置 / 退出。
+        # 菜单：自启 / 迷你条 / 更新 / 设置 / 退出。
         # 打开面板、刷新、同步都改成在界面里做，这里不再保留死分支。
         if cmd == ID_AUTOSTART:
             self._safe(self.on_autostart)
+        elif cmd == ID_MINI:
+            self._safe(self.on_mini)
         elif cmd == ID_SETTINGS:
             self._safe(self.on_settings)
         elif cmd == ID_UPDATE:

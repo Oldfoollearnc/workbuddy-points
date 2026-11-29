@@ -95,6 +95,7 @@
     lastCalSig: '',        // 日历重绘签名
     lastLedgerSig: '',     // 流水行内容签名
     lastWeekSig: '',       // （旧）总览活动卡点阵签名
+    lastWeekCmpSig: '',    // 本周对比签名
     lastSideWeekSig: '',   // 左下角轮播卡点阵签名
     lastPopWeekSig: '',    // 小窗轮播卡点阵签名
     enterUntil: 0,         // 小窗入场期间屏蔽重绘的截止时刻
@@ -137,6 +138,8 @@
   let source = 'demo';
   let ready = false;
   let ACCOUNT = { status: 'disconnected', cloud: null, interval: 60 };
+  // 数据版本：本地刷新发现 rev 没变时直接跳过，避免 60 秒一次的全量重绘
+  let USAGE_REV = null;
 
   /* 口径计算全部在 metrics.js（纯函数、可单测）；这里注入实时数据源。
      下面按原名绑定，调用点一行都不用改。 */
@@ -189,14 +192,16 @@
   function applyUsage(raw, silent) {
     D = normalize(raw);
     window.APP_DATA = D;
+    USAGE_REV = (D.meta && D.meta.rev != null) ? D.meta.rev : null;
     source = (D.meta && D.meta.source === 'local') ? 'real' : 'demo';
     if (!silent) renderActive(true);
   }
 
-  async function loadUsage() {
+  async function loadUsage(rev) {
     if (!bridge.has()) return false;
     try {
-      const raw = await bridge.call('get_usage');
+      const raw = await bridge.call('get_usage', rev == null ? null : rev);
+      if (raw && raw.unchanged) return false;
       if (raw && raw.meta) { applyUsage(raw, true); return true; }
     } catch (e) { console.warn('读取用量失败', e); }
     return false;
@@ -223,6 +228,50 @@
       }
     } catch (e) { /* ignore */ }
     return false;
+  }
+
+  /** 只拉状态字段：60 秒轮询用，避免重复搬最多 1500 条逐笔明细 */
+  async function loadAccountMeta() {
+    if (!bridge.has() || !bridge.can('get_account_meta')) return false;
+    try {
+      const m = await bridge.call('get_account_meta');
+      if (m) {
+        Object.assign(ACCOUNT, m);
+        renderAccountCard();
+        renderSyncRetry();
+        syncStatusbar();
+        return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  /** Python 在同步成功/失败/登录中推送轻量状态 */
+  function applyAccountMeta(meta) {
+    if (!meta) return;
+    Object.assign(ACCOUNT, meta);
+    renderAccountCard();
+    renderSyncRetry();
+    syncStatusbar();
+    if (state.mode === 'popup') renderPopup();
+    else if (state.mode === 'mini') renderMini();
+  }
+
+  /** 同步成功后：数据 + 界面一起刷新（Python 主动调用，不等轮询） */
+  async function reloadAfterSync() {
+    await loadUsage();
+    await loadAccount();
+    renderActive(true);
+    return true;
+  }
+
+  /** 窗口从隐藏恢复：补一次数据和布局，避免显示旧数字/白条。
+   *  用量带 rev，没变化时不搬完整数据；账号只拉轻量状态。 */
+  async function reloadAfterShow() {
+    await loadAccountMeta();
+    await loadUsage(USAGE_REV);
+    renderActive(true);
+    return true;
   }
 
   /* ---------------- 可用额度折算（工作日 / 签到） ---------------- */
@@ -730,6 +779,13 @@
               ? ` <b class="warn-text">⚠ 上次同步没成功（${esc(ACCOUNT.softFail)}），先显示上一次的数据</b>` : '')
           + (ACCOUNT.cloud && ACCOUNT.cloud.stale
               ? ` <b class="warn-text">⚠ ${esc(ACCOUNT.cloud.stale)}</b>` : '');
+      const se = ACCOUNT.sessionExpiresAt;
+      if (se) {
+        const left = new Date(String(se).replace(' ', 'T')).getTime() - Date.now();
+        if (left > 0 && left < 48 * 3600000) {
+          txt += ` <b class="warn-text">登录会话约 ${Math.max(1, Math.round(left / 3600000))} 小时后过期，建议提前扫码</b>`;
+        }
+      }
     } else {
       txt = `当前只有<b>本机记录</b>：消耗与 Token 实时，但<b>不含账号余额</b>；`
           + `点右上角头像 → 连接账号（扫码一次），之后自动显示可用积分与周期。`;
@@ -737,12 +793,8 @@
     if (D.meta && D.meta.sourceKind === 'db') {
       txt += ' 未找到会话明细，已按 <b>workbuddy.db</b> 估算。';
     }
-    // 逐笔合计与账号自报"已用"必然有差（周期边界 + 入账时序）。正常只差 1-2 个批次，
-    // 所以只在 ≥3%（异常）时才占用提示条，避免天天挂一句让人麻木的免责声明。
-    const c = ACCOUNT && ACCOUNT.cloud;
-    if (connected && c && c.used > 0 && Math.abs(c.driftPct || 0) >= 0.03) {
-      txt += ` · 逐笔与已用差 <b>${(c.driftPct * 100).toFixed(1)}%</b>（入账时序，以云端为准）`;
-    }
+    // 逐笔合计与"已用"受积分包周期、免费额度、入账时序影响，不是同一个口径；
+    // 放到设置页的数据核对里，别在首屏挂一个 340% 的假告警吓人。
     el.innerHTML = txt;
 
     // 未连接时整屏没有主按钮，引导只写在正文里（"点右上角头像"）。
@@ -1706,6 +1758,7 @@
   }
   function startEtaTicker() {
     setInterval(() => {
+      if (document.hidden || state.mode === 'mini') return;
       const now = Math.round(Date.now() / 1000);
       $$('.ck-eta').forEach(el => {
         const left = (+el.dataset.until || 0) - now;
@@ -1842,11 +1895,15 @@
       if (document.visibilityState !== 'visible') return;
       try {
         if (bridge.has()) {
-          const raw = await bridge.call('refresh_usage');
+          // 带 rev 请求：文件没变时后端只回一个 { unchanged:true }，
+          // 不再每 60 秒搬一遍完整数据、也不再重绘整页。
+          const raw = await bridge.call('refresh_usage', USAGE_REV);
+          if (raw && raw.unchanged) return;
           if (raw && raw.meta) {
             applyUsage(raw, true);
-            if (state.mode === 'main') renderActive(true);
-            else renderPopup();
+            if (state.mode === 'mini') renderMini();
+            else if (state.mode === 'popup') renderPopup();
+            else renderActive(true);
           }
         }
       } catch (e) { /* ignore */ }
@@ -1960,10 +2017,11 @@
     const configured = hasQuota();
     setText('#miniToday', F.credit(stat.consumed));
     setText('#miniAvail', configured ? F.credit(acc.available) : '—');
-    const opts = clientOptions();
-    const split = (opts ? opts.filter(o => o.id) : [])
+    // 迷你条只有一行，来源必须说"今天"：clientOptions 是近 30 天合计，
+    // 用在今天这一行会让人误以为今天花了 5000 分。
+    const split = (todayByClient() || [])
       .filter(o => o.points > 0).slice(0, 2)
-      .map(o => `${clientShort(o.name)} ${Math.round(o.points)}`);
+      .map(o => `${clientShort(o.name)} ${F.credit(o.points)}`);
     setText('#miniSrc', split.length ? split.join(' · ') : (stat.cloud ? '云端' : '本机'));
     const dot = $('#miniDot');
     const budget = Number(prefs.dailyBudget) || 0;
@@ -2228,12 +2286,36 @@
     setText('#kpiAvg', `${F.fmtWan(tk / Math.max(1, reqForToken))} / 次`);
 
     // 四张卡各配一条 14 天迷你趋势：可用余额 / 每日消耗 / 每日调用 / 每日 Token
-    const last14 = D.daily.slice(-14);
+    // 消耗和调用必须跟 KPI 同口径（云端优先），否则同一屏上「今日 0.97」
+    // 和趋势线最后一天会对不上。Token 仍取本机。
+    const series14 = dailySeries(14);
+    const callMap = {};
+    (ACCOUNT && Array.isArray(ACCOUNT.daily) ? ACCOUNT.daily : []).forEach(d => {
+      if (d && d.date) callMap[String(d.date).slice(0, 10)] = Number(d.calls) || 0;
+    });
+    (D.daily || []).forEach(d => {
+      const t = d.date && String(d.date).length === 5 ? monthDayToDate(d.date) : null;
+      if (!t) return;
+      const key = dayKeyOf(t);
+      if (callMap[key] == null) callMap[key] = Number(d.calls) || 0;
+    });
+    const keys14 = [];
+    const t14 = startOfDay(new Date());
+    for (let i = 13; i >= 0; i--) keys14.push(dayKeyOf(addDays(t14, -i)));
+    const avail14 = new Array(14).fill(0);
+    let running = Number(acc.available) || 0;
+    for (let i = 13; i >= 0; i--) {
+      avail14[i] = round2(running);
+      running += Number(series14[i] && series14[i].consumed) || 0;
+    }
+    const token14 = D.daily.slice(-14).map(d => d.tokens || 0);
+    const req14 = keys14.map(k => callMap[k] || 0);
+    req14[13] = stat.requests;      // 今天跟 KPI 完全一致（含同步后本机 tail）
     const sparks = {
-      available: last14.map(d => d.balance),
-      todayUsed: last14.map(d => d.consumed),
-      todayReq: last14.map(d => d.calls || 0),
-      todayToken: last14.map(d => d.tokens || 0)
+      available: avail14,
+      todayUsed: series14.map(d => d.consumed),
+      todayReq: req14,
+      todayToken: token14
     };
     $$('[data-spark]').forEach(node => {
       C.sparkline(node, { values: sparks[node.dataset.spark] || [] });
@@ -2943,6 +3025,9 @@
     };
     const cur = sumFrom(monday, days);
     const prev = sumFrom(lastMon, days);
+    const sig = `${days}|${cur}|${prev}|${prefs.holiday}`;
+    if (sig === ui.lastWeekCmpSig) return;
+    ui.lastWeekCmpSig = sig;
     setText('#weekCmpSub', `本周 ${days} 天 vs 上周同期 ${days} 天 · 只统计这台机器的会话记录`);
     const chip = $('#weekCmpDelta');
     if (chip) {
@@ -3527,11 +3612,13 @@
     if (lsEl) lsEl.title = ls ? ls + pendingTxt + (ACCOUNT.lastError ? ' · ' + ACCOUNT.lastError : '') : '';
     const sel = $('#cloudInterval');
     if (sel && document.activeElement !== sel) sel.value = String(ACCOUNT.interval == null ? 60 : ACCOUNT.interval);
-    setText('#cloudHint', ACCOUNT.lastError
+    const sessionNote = (isLive && ACCOUNT.sessionExpiresAt)
+      ? ` · 登录会话有效至 ${ACCOUNT.sessionExpiresAt}（服务端 7 天硬过期）` : '';
+    setText('#cloudHint', (ACCOUNT.lastError
       ? `最近一次同步失败：${ACCOUNT.lastError}（登录态可能已过期，点「连接账号」重新扫码）`
       : isLive
         ? '数据只读；登录态经 DPAPI 加密保存在本机，不上传'
-        : '扫码在官方页面完成，登录态只保存在本机（DPAPI 加密）');
+        : '扫码在官方页面完成，登录态只保存在本机（DPAPI 加密）') + sessionNote);
   }
 
   /** 打开设置页时查一次版本（有缓存就不发请求）。有新版本才改副标题。 */
@@ -4719,7 +4806,7 @@
     readWinState();
     setInterval(() => {
       if (state.mode === 'main' && document.visibilityState === 'visible') readWinState();
-    }, 1500);
+    }, 3000);
 
     /* 点排行里的某一行 → 跳积分流水并筛好这个项目 / 模型，省得再去下拉里找 */
     document.addEventListener('click', e => {
@@ -5036,23 +5123,31 @@
     $$('#rangeSeg button').forEach(b => b.classList.toggle('is-active', String(b.dataset.range) === String(state.range)));
 
     if (HASH_MODE || bridge.has()) {
+      const primary = state.mode === 'main';   // 主窗负责版本/自启/任务，其他窗口复用缓存
       document.body.classList.add('is-loading');
       // 启动阶段只用启动遮罩，不再叠一层 loading-veil（两个转圈会打架）
       await whenBridgeReady();
       await loadUsage();
       await loadAccount();
-      await loadVersion();
       await loadCheckin();
-      pushCheckinOptions();   // 让 Python 侧配置与界面开关对齐，避免"界面关了它还在签"
-      loadAutostart();
-      // 任务进度不挡首屏：它要打两个网络请求，还可能排在账号同步后面等锁，
-      // 放在 boot 里 await 会让启动遮罩多停好几秒。
-      setTimeout(() => { loadTasks().then(() => renderSideSwipe()); }, 400);
-      // 任务接口偶发 401：启动那次失败后，每 30 分钟再试一次（直到成功）
-      setInterval(() => {
-        if (!bridge.has() || (TASKS && TASKS.ok)) return;
-        loadTasks().then(() => renderSideSwipe());
-      }, 30 * 60 * 1000);
+      if (primary) {
+        await loadVersion();
+        pushCheckinOptions();   // 只让主窗写一次配置，避免三个窗口同时落盘
+        loadAutostart();
+        // 任务进度不挡首屏：它要打两个网络请求，还可能排在账号同步后面等锁，
+        // 放在 boot 里 await 会让启动遮罩多停好几秒。
+        // 等 auto-restore 的账号同步先跑完：任务接口和同步共用登录窗，
+        // 启动时抢锁只会让扫码/同步多等几秒。
+        setTimeout(() => { loadTasks().then(() => renderSideSwipe()); }, 15000);
+        // 任务接口偶发 401：启动那次失败后，每 30 分钟再试一次（直到成功）
+        setInterval(() => {
+          if (!bridge.has() || (TASKS && TASKS.ok)) return;
+          loadTasks().then(() => renderSideSwipe());
+        }, 30 * 60 * 1000);
+      } else if (state.mode === 'popup') {
+        // 小窗需要任务 chip，但等主窗先把缓存取回来，别在启动时抢同一把锁
+        setTimeout(() => { loadTasks().then(() => renderPopSwipe()); }, 20000);
+      }
     }
 
     // 只有浏览器预览（没有桌面桥）才生成演示数据：
@@ -5070,16 +5165,27 @@
     setupLocalRefresh();
     startEtaTicker();
 
-    // 后台同步完成后自动刷新账号卡片（60 秒轮询一次，本地调用，无网络开销）
+    // 后台同步完成后的兜底轮询：先拿轻量 meta，只有 lastSync/status 真的变了
+    // 才去拉完整账号（最多 1500 条逐笔），不再每 60 秒搬一遍全量数据。
     setInterval(async () => {
       if (!bridge.has()) return;
-      const before = ACCOUNT && ACCOUNT.lastSync;
-      await loadAccount();
-      if (ACCOUNT && ACCOUNT.lastSync !== before) {
-        renderAccountCard();
-        renderActive(true);
+      const beforeSync = ACCOUNT && ACCOUNT.lastSync;
+      const beforeStatus = ACCOUNT && ACCOUNT.status;
+      if (bridge.can('get_account_meta')) {
+        await loadAccountMeta();
+        if ((ACCOUNT && ACCOUNT.lastSync) !== beforeSync
+            || (ACCOUNT && ACCOUNT.status) !== beforeStatus) {
+          await loadAccount();
+          renderActive(true);
+        }
+      } else {
+        await loadAccount();
+        if (ACCOUNT && ACCOUNT.lastSync !== beforeSync) {
+          renderAccountCard();
+          renderActive(true);
+        }
       }
-    }, 60000);
+    }, 30000);
   }
 
   window.App = {
@@ -5112,6 +5218,12 @@
       if (ok) renderActive();
       return ok;
     },
+    /** Python 同步成功后调用：数据 + 界面一起刷新 */
+    reloadAfterSync,
+    /** Python 显示窗口后调用：补一次账号状态/用量，避免长时间隐藏后数字过期 */
+    reloadAfterShow,
+    /** Python 推送轻量账号状态（登录中 / 已过期 / 同步失败） */
+    applyAccountMeta,
     /** 由 Python 在后台签到结束后调用：把结论推到结果条上 */
     /** 供 Python 侧（托盘菜单）切到指定页 */
     go: v => { try { go(v); } catch (e) { /* ignore */ } },

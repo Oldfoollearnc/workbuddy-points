@@ -2607,13 +2607,13 @@ body[data-mode="popup"] .rz { display: none; }
 .kpi.is-over { box-shadow: inset 0 0 0 1px var(--warn); }
 .kpi.is-over .kpi-value span { color: var(--warn); }
 /* 本周对比：两根横条 + 数字，不做图表库 */
-.week-cmp { display: flex; flex-direction: column; gap: 10px; padding: 2px 2px 4px; }
-.week-cmp-row { display: flex; align-items: center; gap: 10px; font-size: 11.5px; color: var(--text-3); }
-.week-cmp-row b { min-width: 64px; color: var(--text-1); font-variant-numeric: tabular-nums; }
-.week-cmp-track { flex: 1; height: 8px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+.week-cmp { display: flex; flex-direction: column; gap: 14px; padding: 8px 4px 10px; }
+.week-cmp-row { display: flex; align-items: center; gap: 12px; min-height: 22px; font-size: 12px; color: var(--text-3); }
+.week-cmp-row b { min-width: 72px; color: var(--text-1); font-variant-numeric: tabular-nums; }
+.week-cmp-track { flex: 1; height: 10px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
 .week-cmp-track i { display: block; height: 100%; border-radius: 99px; background: var(--brand); }
 .week-cmp-row.is-prev .week-cmp-track i { background: var(--border-2); }
-.week-cmp-val { min-width: 84px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); }
+.week-cmp-val { min-width: 96px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); }
 
 /* ---------- 迷你条（独立窗口，常驻置顶） ---------- */
 .mini-shell { display: none; }

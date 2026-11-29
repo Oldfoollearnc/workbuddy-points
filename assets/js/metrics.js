@@ -443,9 +443,12 @@
     });
   }
 
-  /** 区间内消耗：云端逐笔（含同步后本机）优先，未连接回落 D.daily */
+  /** 区间内消耗：云端按天聚合优先，未连接回落 D.daily。
+   *
+   * 不能用 usageRows 算周/月：接口最多只给 1500 条，重度账号 7 天就可能超，
+   * 越算越少。ACCOUNT.daily 是后端用全量逐笔聚合出来的，没有截断。 */
   function quotaWindow(kind) {
-    const { D } = ctx();
+    const { D, ACCOUNT } = ctx();
     const now = new Date();
     let from;
     if (kind === 'day') {
@@ -459,14 +462,30 @@
 
     const rows = cloudRows();
     if (rows) {
-      let sum = 0;
-      rows.forEach(r => {
-        const t = rowTime(r);
-        if (!isNaN(t.getTime()) && t >= from && t <= now) sum += Number(r.credit) || 0;
+      // 今天用 todayStat（云端 + 同步后本机）；今天以前用云端按天，缺失再用本机台账补。
+      const today = startOfDay(now);
+      const cmap = {};
+      if (ACCOUNT && Array.isArray(ACCOUNT.daily)) {
+        ACCOUNT.daily.forEach(d => {
+          if (d && d.date) cmap[String(d.date).slice(0, 10)] = Number(d.points) || 0;
+        });
+      }
+      const lmap = {};
+      (D.daily || []).forEach(d => {
+        const t = monthDayToDate(d.date, now);
+        if (t) lmap[dayKeyOf(t)] = Number(d.consumed) || 0;
       });
+
+      let sum = todayStat().consumed;
+      for (let d = startOfDay(from); d < today; d = addDays(d, 1)) {
+        const key = dayKeyOf(d);
+        sum += (cmap[key] != null ? cmap[key] : (lmap[key] || 0));
+      }
+      // lastSync 之后、今天之前的本机记录还没进云端，单独补上（今天的已经算在 todayStat 里）
       localTail().forEach(e => {
         const t = e.time instanceof Date ? e.time : new Date(e.time);
-        if (!isNaN(t.getTime()) && t >= from && t <= now) sum += Number(e.points) || 0;
+        if (isNaN(t.getTime()) || t >= today || t < from) return;
+        sum += Number(e.points) || 0;
       });
       return { sum: round2(sum), from };
     }
