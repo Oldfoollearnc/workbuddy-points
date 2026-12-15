@@ -220,6 +220,28 @@ class MapTest(unittest.TestCase):
         self.assertIn("requestTime", text)
         self.assertNotIn("9.99", text)
 
+    def test_cookie_domain_match_rejects_spoofed_suffix(self):
+        """evilworkbuddy.cn / workbuddy.cn.evil.com 不能被当成自家域 Cookie 保存。"""
+        self.assertTrue(A._cookie_domain_ok("workbuddy.cn"))
+        self.assertTrue(A._cookie_domain_ok(".workbuddy.cn"))
+        self.assertTrue(A._cookie_domain_ok("www.codebuddy.cn"))
+        self.assertFalse(A._cookie_domain_ok("evilworkbuddy.cn"))
+        self.assertFalse(A._cookie_domain_ok("workbuddy.cn.evil.com"))
+        self.assertFalse(A._cookie_domain_ok(""))
+
+    def test_logout_returns_busy_when_sync_lock_held(self):
+        """同步还没结束时退出登录不能硬清：返回 busy，保留账号状态。"""
+        self.svc.state.update({"status": "connected", "cloud": {"available": 12},
+                               "softFail": "x", "failStreak": 2, "suspect": True})
+        fake_lock = mock.Mock()
+        fake_lock.acquire.return_value = False
+        with mock.patch.object(self.svc, "_sync_lock", fake_lock):
+            out = self.svc.logout()
+        self.assertFalse(out.get("ok"))
+        self.assertTrue(out.get("busy"))
+        self.assertEqual(self.svc.state.get("status"), "connected")
+        self.assertIsNotNone(self.svc.state.get("cloud"))
+
     def test_logout_really_disconnects(self):
         """退出登录必须删掉会话存档并记住"不要自动回填"。"""
         with open(self.cookie, "wb") as f:

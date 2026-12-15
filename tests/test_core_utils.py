@@ -132,6 +132,40 @@ class AtomicWriteTest(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_concurrent_writers_same_path_stay_valid(self):
+        """同一路径被多个线程同时原子写：不报错，最终文件仍是完整合法 JSON。"""
+        import json
+        import tempfile
+        import threading
+
+        import fsutil
+
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        errs = []
+        try:
+            def writer(tag):
+                try:
+                    for i in range(15):
+                        fsutil.save_json(path, {"tag": tag, "i": i, "pad": "x" * 2000})
+                except Exception as e:
+                    errs.append(repr(e))
+
+            ths = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+            for th in ths:
+                th.start()
+            for th in ths:
+                th.join(timeout=10)
+            self.assertEqual(errs, [])
+            with open(path, encoding="utf-8") as f:
+                obj = json.load(f)
+            self.assertIn(obj.get("tag"), (0, 1, 2, 3))
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     def test_load_json_handles_broken_file(self):
         import tempfile
 

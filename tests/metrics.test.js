@@ -178,6 +178,47 @@ ok('周/月区间用云端按天聚合，不受 1500 条逐笔截断影响', () 
   });
   assert.strictEqual(M.quotaWindow('week').sum, 1000 + wd);
 });
+ok('云端缺某天时用本机整天兜底，不再叠加同步后 tail（避免双算）', () => {
+  const yest = M.addDays(NOW, -1);
+  const yKey = M.dayKeyOf(yest);
+  const syncAt = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate(), 9, 0, 0);
+  const tailAfter = new Date(yest.getFullYear(), yest.getMonth(), yest.getDate(), 10, 0, 0);
+  M.configure({
+    prefs: () => ({ holiday: false, signin: false }),
+    account: () => ({
+      status: 'connected',
+      lastSync: fmt(syncAt),
+      cloud: { total: 500, available: 200, used: 300 },
+      usageRows: [{ id: 't1', t: fmt(NOW), credit: 50, model: 'm', purpose: 'agent' }],
+      daily: [{ date: TODAY, points: 50 }]
+    }),
+    data: () => ({
+      ledger: [{ id: 'l1', time: tailAfter, type: 'consume', points: 90, model: 'm', tokens: 1 }],
+      recent: [[tailAfter.getTime(), 90]],
+      today: {}, daily: [{ date: yKey.slice(5), consumed: 100 }], hourly: [], models: []
+    })
+  });
+  const monthFrom = M.quotaWindow('month').from;
+  const weekFrom = M.quotaWindow('week').from;
+  const yStart = M.startOfDay(yest);
+  const kind = monthFrom.getTime() <= yStart.getTime() ? 'month'
+    : (weekFrom.getTime() <= yStart.getTime() ? 'week' : null);
+  if (kind) assert.strictEqual(M.quotaWindow(kind).sum, 150);  // 今日 50 + 昨日整天 100
+});
+ok('上次同步超过 72 小时仍按最近记录扣减待入账', () => {
+  const oldSync = new Date(NOW.getTime() - 5 * 86400000);
+  const recentAt = NOW.getTime() - 3600000;
+  M.configure({
+    prefs: () => ({ holiday: false, signin: false }),
+    account: () => ({
+      status: 'connected', lastSync: fmt(oldSync),
+      cloud: { total: 500, available: 200, used: 300 },
+      usageRows: [], daily: []
+    }),
+    data: () => ({ ledger: [], recent: [[recentAt, 50]], today: {}, daily: [], hourly: [], models: [] })
+  });
+  assert.strictEqual(M.pendingSinceSync(), 50);
+});
 
 /* ---------------- 未连接时回落本机 ---------------- */
 

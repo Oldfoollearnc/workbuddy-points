@@ -17,6 +17,7 @@ WorkBuddy 真实用量数据源
 界面显示"本周期消耗"而不是编造一个余额。
 """
 import datetime as dt
+import html
 import json
 import os
 import threading
@@ -72,11 +73,19 @@ def _merge_ledger(by_day, by_day_req, now):
     """
     with _ledger_lock:
         led = fsutil.load_json(LEDGER_PATH, {}) or {}
+        if not isinstance(led, dict):
+            led = {}
         days = led.get("days") if isinstance(led.get("days"), dict) else {}
         # 「清空台账」不是删文件：留一个 resetAt，之后只记这一天及以后的数据，
         # 否则下一次刷新会立刻用 JSONL 把历史重建回来，等于没清。
         reset_at = str(led.get("resetAt") or "")
         changed = False
+        if reset_at:
+            kept = {k: v for k, v in days.items()
+                    if isinstance(k, str) and k >= reset_at and isinstance(v, dict)}
+            if len(kept) != len(days):
+                days = kept
+                changed = True
         for d, v in by_day.items():
             key = d.isoformat()
             if reset_at and key < reset_at:
@@ -99,11 +108,24 @@ def _merge_ledger(by_day, by_day_req, now):
         return days
 
 
+def clear_ledger():
+    """清空本机台账历史：留 resetAt，只保留今天起的数据（与后台合并共用锁）。"""
+    with _ledger_lock:
+        reset_at = dt.date.today().isoformat()
+        fsutil.save_json(LEDGER_PATH, {"days": {}, "resetAt": reset_at})
+        return reset_at
+
+
 def ledger_info():
     """给设置页看的台账概况。"""
     with _ledger_lock:
         led = fsutil.load_json(LEDGER_PATH, {}) or {}
+    if not isinstance(led, dict):
+        led = {}
     days = led.get("days") if isinstance(led.get("days"), dict) else {}
+    reset_at = str(led.get("resetAt") or "")
+    if reset_at:
+        days = {k: v for k, v in days.items() if isinstance(k, str) and k >= reset_at}
     size = 0
     try:
         size = os.path.getsize(LEDGER_PATH)
@@ -271,7 +293,8 @@ def _scan_file(path, offset=0):
 
     out = []
     for raw in buf[:end + 1].split(b"\n"):
-        if not raw or b'"credit"' not in raw:
+        # 两段字节预筛都在 C 层完成，绝大多数对话/工具输出行不必进 json.loads
+        if not raw or b'"credit"' not in raw or b'"rawUsage"' not in raw:
             continue
         try:
             obj = json.loads(raw.decode("utf-8", "ignore"))
@@ -344,6 +367,7 @@ class UsageService:
         self._started_at = 0
         self._rev = 0
         self._agg_sig = None
+        self._file_sig = None
         self.source = data_source.resolve()   # 最近一次解析到的数据目录
 
     # ---------- 对外 ----------
@@ -395,6 +419,9 @@ class UsageService:
         删完不必自己重建，下一次 refresh() 发现缓存不在就会全量读一遍（会慢 1 秒左右）。
         """
         try:
+            # 清掉内存里的快捷缓存签名，下一次刷新才会真正重扫并重建磁盘缓存
+            self._agg_sig = None
+            self._file_sig = None
             if os.path.exists(CACHE_PATH):
                 os.remove(CACHE_PATH)
                 return True
@@ -480,6 +507,30 @@ class UsageService:
                         files.append((p, st.st_mtime, st.st_size))
         files.sort()
 
+        now = dt.datetime.now()
+
+        def _stamp(path):
+            try:
+                return os.path.getmtime(path)
+            except OSError:
+                return 0
+
+        # 聚合签名：目录/日期/小时/配置/别名没变才算同一份结果。
+        agg_sig = (self.source.get("home"), now.date().isoformat(), now.hour,
+                   _stamp(CONFIG_PATH), _stamp(ALIAS_PATH))
+        files_key = tuple(files)
+        # 热路径：内存里已有结果，文件 stat 签名也没变 → 不必再读几 MB 的磁盘缓存 JSON。
+        if (not force and self._data is not None
+                and self._agg_sig == agg_sig
+                and getattr(self, "_file_sig", None) == files_key):
+            out = dict(self._data)
+            meta = dict(out.get("meta") or {})
+            meta["updated"] = now.strftime("%H:%M")
+            meta["updatedFull"] = now.strftime("%m-%d %H:%M")
+            meta["cached"] = True
+            out["meta"] = meta
+            return out
+
         cache = None if force else self._load_cache()
         if cache is not None and cache.get("home") != self.source["home"]:
             cache = None                     # 换过数据目录，旧缓存作废
@@ -528,18 +579,8 @@ class UsageService:
         if set(stats) != set(prev):
             dirty = True
 
-        now = dt.datetime.now()
-
-        def _stamp(path):
-            try:
-                return os.path.getmtime(path)
-            except OSError:
-                return 0
-
-        # 聚合签名：文件没变、配置/别名没变、还在同一个小时 → 直接复用上一次聚合。
-        # 以前每 60 秒把 1.4 万条记录重新分组一遍，纯属白烧 CPU。
-        agg_sig = (self.source.get("home"), now.date().isoformat(), now.hour,
-                   _stamp(CONFIG_PATH), _stamp(ALIAS_PATH))
+        # 聚合签名没变 + 文件没变 → 直接复用上一次聚合（上面已覆盖内存热路径，
+        # 这里兜底：首次从磁盘缓存加载后文件全部未变的情况）。
         if not dirty and self._data and self._agg_sig == agg_sig:
             out = dict(self._data)
             meta = dict(out.get("meta") or {})
@@ -560,6 +601,7 @@ class UsageService:
         data["meta"]["rev"] = self._rev
         data["meta"]["cached"] = not dirty
         self._agg_sig = agg_sig
+        self._file_sig = files_key
         if dirty:
             try:
                 fsutil.save_json(CACHE_PATH,
@@ -632,29 +674,42 @@ class UsageService:
             base = os.path.basename(rec["cwd"].rstrip("\\/")) or "未归类"
             return aliases.get(base, base)
 
-        def day_of(r):
-            return dt.datetime.fromtimestamp(r["ts"] / 1000).date()
-
         # 统计窗口（设置 → 数据源 → 覆盖天数）：只聚合最近 N 天，
         # 但"周期已用额度"必须按全部记录算，否则窗口一变可用余额就失真。
         all_records = records
         cover_days = int(cfg.get("cover_days") or 0)
+        # 每条记录只做一次时区换算 / 模型名 / 项目名 / 工具分组，后面所有窗口共用。
+        # 之前十几个循环各自 fromtimestamp + 查表，1.4 万条记录要 0.25s，纯属重复算。
+        prepared = []
+        for r in all_records:
+            t = dt.datetime.fromtimestamp(r["ts"] / 1000)
+            x = dict(r)
+            x["_dt"] = t
+            x["_d"] = t.date()
+            x["_h"] = t.hour
+            x["_model"] = _friendly_model(r["model"])
+            x["_proj"] = proj_name(r)
+            x["_tool"] = _tool_group(r["tool"], r["type"], r["role"])
+            prepared.append(x)
         if cover_days > 0:
             cutoff = today - dt.timedelta(days=cover_days - 1)
-            records = [r for r in records if day_of(r) >= cutoff]
-        all_days = {day_of(r) for r in all_records}
+            records = [r for r in prepared if r["_d"] >= cutoff]
+        else:
+            records = prepared
+        all_days = {r["_d"] for r in prepared}
 
         by_day = defaultdict(float)
         by_day_req = defaultdict(int)
         by_day_tok = defaultdict(int)
         for r in records:
-            d = day_of(r)
+            d = r["_d"]
             by_day[d] += r["credit"]
             by_day_req[d] += 1
             by_day_tok[d] += r["tokens"]
 
-        today_recs = [r for r in records if day_of(r) == today]
-        yest_recs = [r for r in records if day_of(r) == today - dt.timedelta(days=1)]
+        yest_day = today - dt.timedelta(days=1)
+        today_recs = [r for r in records if r["_d"] == today]
+        yest_recs = [r for r in records if r["_d"] == yest_day]
 
         today_credit = sum(r["credit"] for r in today_recs)
         # 同比卡到"此刻"：昨天同一时刻之前的累计。拿今天到现在的消耗比昨天全天，
@@ -664,9 +719,40 @@ class UsageService:
         today_tokens = sum(r["tokens"] for r in today_recs)
         today_reqs = len(today_recs)
 
+        hourly_buckets = [[] for _ in range(24)]
+        by_model = defaultdict(float)
+        by_model_calls = defaultdict(int)
+        by_tool = defaultdict(float)
+        by_proj = defaultdict(float)
+        models_today = {}
+        purposes_today = {}
+        projects_today = {}
+        top_call = None
+        for r in today_recs:
+            hourly_buckets[r["_h"]].append(r)
+            name = r["_model"]
+            by_model[name] += r["credit"]
+            by_model_calls[name] += 1
+            by_tool[r["_tool"]] += r["credit"]
+            by_proj[r["_proj"]] += r["credit"]
+            e = models_today.setdefault(name, {"name": name, "points": 0.0, "calls": 0})
+            e["points"] += r["credit"]
+            e["calls"] += 1
+            key = (r.get("purpose") or "会话").strip() or "会话"
+            e = purposes_today.setdefault(key, {"name": key, "points": 0.0, "calls": 0})
+            e["points"] += r["credit"]
+            e["calls"] += 1
+            p = r["_proj"]
+            e = projects_today.setdefault(p, {"name": p, "points": 0.0, "calls": 0, "tokens": 0})
+            e["points"] += r["credit"]
+            e["calls"] += 1
+            e["tokens"] += r.get("tokens") or 0
+            if top_call is None or r["credit"] > top_call["credit"]:
+                top_call = r
+
         hourly = []
         for h in range(24):
-            rs = [r for r in today_recs if dt.datetime.fromtimestamp(r["ts"] / 1000).hour == h]
+            rs = hourly_buckets[h]
             hourly.append({
                 "hour": h,
                 "label": f"{h:02d}:00",
@@ -679,32 +765,54 @@ class UsageService:
 
         peak = max(hourly, key=lambda x: x["points"]) if hourly else hourly[0]
 
-        by_model = defaultdict(float)
-        by_model_calls = defaultdict(int)
-        for r in today_recs:
-            name = _friendly_model(r["model"])
-            by_model[name] += r["credit"]
-            by_model_calls[name] += 1
         models = _mix(by_model, today_credit)
         # 调用次数：今日消耗构成按"次数"拆环图，积分占比只作参考
         for m in models:
             m["calls"] = by_model_calls.get(m["name"], 0)
-
-        by_tool = defaultdict(float)
-        for r in today_recs:
-            by_tool[_tool_group(r["tool"], r["type"], r["role"])] += r["credit"]
-
-        by_proj = defaultdict(float)
-        for r in today_recs:
-            by_proj[proj_name(r)] += r["credit"]
         projects = _mix(by_proj, today_credit)
 
-        # 近 7 天调用类型（取总量前 5，其余合并为「其他」），统一用于环形图 / 堆叠图 / 热力图
+        # 一次遍历算完 7 天 / 30 天 / 本月 / 全部四档项目窗口，
+        # 以及 30 天模型、近 7 天调用类型与模型序列、模型/项目深层聚合。
+        proj_acc = {"7": defaultdict(float), "30": defaultdict(float),
+                    "month": defaultdict(float), "all": defaultdict(float)}
         week_tools = defaultdict(float)
+        week_models = defaultdict(float)
+        by_model30 = defaultdict(lambda: {"points": 0.0, "calls": 0, "tokens": 0})
+        models_deep = {}
+        proj_deep = {}
         for r in records:
-            d = dt.datetime.fromtimestamp(r["ts"] / 1000).date()
-            if (today - d).days < 7:
-                week_tools[_tool_group(r["tool"], r["type"], r["role"])] += r["credit"]
+            c = r["credit"]
+            d = r["_d"]
+            m = r["_model"]
+            p = r["_proj"]
+            days_ago = (today - d).days
+            proj_acc["all"][p] += c
+            if days_ago < 7:
+                proj_acc["7"][p] += c
+                week_tools[r["_tool"]] += c
+                week_models[m] += c
+            if days_ago < 30:
+                proj_acc["30"][p] += c
+                it = by_model30[m]
+                it["points"] += c
+                it["calls"] += 1
+                it["tokens"] += r["tokens"]
+            if (d.year, d.month) == (today.year, today.month):
+                proj_acc["month"][p] += c
+            e = models_deep.setdefault(m, {"name": m, "points": 0.0, "calls": 0,
+                                           "freeCalls": 0, "first": r["ts"], "last": r["ts"]})
+            e["points"] += c
+            e["calls"] += 1
+            if c <= 0:
+                e["freeCalls"] += 1
+            e["first"] = min(e["first"], r["ts"])
+            e["last"] = max(e["last"], r["ts"])
+            pe = proj_deep.setdefault(p, {"name": p, "points": 0.0, "calls": 0,
+                                          "days": set(), "models": defaultdict(float)})
+            pe["points"] += c
+            pe["calls"] += 1
+            pe["days"].add(d)
+            pe["models"][m] += c
         ranked = sorted(week_tools.items(), key=lambda kv: -kv[1])
         top_tools = [k for k, _v in ranked[:5]]
         task_defs = [{"key": k, "name": k, "tone": TONE_ORDER[i % len(TONE_ORDER)]}
@@ -732,13 +840,6 @@ class UsageService:
             })
 
         # 近 30 天 × 模型（模型使用量卡片的本机兜底口径，含调用次数与 Token）
-        by_model30 = defaultdict(lambda: {"points": 0.0, "calls": 0, "tokens": 0})
-        for r in records:
-            if (today - day_of(r)).days < 30:
-                it = by_model30[_friendly_model(r["model"])]
-                it["points"] += r["credit"]
-                it["calls"] += 1
-                it["tokens"] += r["tokens"]
         models30 = [{"name": k, "points": round(v["points"], 2), "calls": v["calls"], "tokens": v["tokens"]}
                     for k, v in sorted(by_model30.items(), key=lambda kv: -kv[1]["points"])]
 
@@ -750,11 +851,11 @@ class UsageService:
         if cycle_start:
             try:
                 sd = dt.datetime.strptime(cycle_start, "%Y-%m-%d").date()
-                used_in_cycle = sum(r["credit"] for r in all_records if sd <= day_of(r) <= today)
+                used_in_cycle = sum(r["credit"] for r in prepared if sd <= r["_d"] <= today)
             except ValueError:
-                used_in_cycle = sum(r["credit"] for r in all_records)
+                used_in_cycle = sum(r["credit"] for r in prepared)
         else:
-            used_in_cycle = sum(r["credit"] for r in all_records)
+            used_in_cycle = sum(r["credit"] for r in prepared)
         available = max(0.0, cfg["total"] - used_in_cycle) if configured else 0.0
         used_pct = (used_in_cycle / cfg["total"]) if configured and cfg["total"] else 0.0
 
@@ -772,93 +873,55 @@ class UsageService:
         # 项目构成：7 天 / 30 天 / 本月三档。
         # 一个账号可能两台机器都在用，云端逐笔没有机器标识，只有本机能回答
         # "这台机器花了多少" —— 所以项目排行固定按本机记录算，只是换了窗口。
-        def proj_window(days=None, month=False):
-            agg = defaultdict(float)
-            for r in records:
-                d = dt.datetime.fromtimestamp(r["ts"] / 1000).date()
-                if month:
-                    if (d.year, d.month) != (today.year, today.month):
-                        continue
-                elif days is not None and (today - d).days >= days:
-                    continue
-                agg[proj_name(r)] += r["credit"]
+        def proj_window(agg):
             total = round(sum(agg.values()), 2)
             top = sorted(agg.items(), key=lambda kv: -kv[1])[:5]
+            top_names = {name for name, _v in top}
             folded = defaultdict(float)
             for name, v in agg.items():
-                folded[name if name in dict(top) else "其他项目"] += v
+                folded[name if name in top_names else "其他项目"] += v
             return {"items": _mix(folded, sum(folded.values())), "total": total,
                     "projects": len(agg)}
 
-        pw7 = proj_window(days=7)
+        pw7 = proj_window(proj_acc["7"])
         projects7 = pw7["items"]
-        pw30 = proj_window(days=30)
-        pw_month = proj_window(month=True)
+        pw30 = proj_window(proj_acc["30"])
+        pw_month = proj_window(proj_acc["month"])
 
         # 全部项目名（不折叠、不截断）：设置页的别名列表要能看到所有项目，
         # 而排行只保留 Top 5 + 其他项目，不能拿它当全量。
-        by_proj_all = defaultdict(float)
-        for r in records:
-            by_proj_all[proj_name(r)] += r["credit"]
+        by_proj_all = proj_acc["all"]
         project_names = [k for k, _v in sorted(by_proj_all.items(), key=lambda kv: -kv[1])]
         projects_all = [{"name": k, "points": round(v, 2)}
                         for k, v in sorted(by_proj_all.items(), key=lambda kv: -kv[1])]
 
-        # ---- 详情浮层用的深层聚合：界面只给聚合结果，这里给"再往下一层" ----
-        # 今日按模型（含 0 积分的免费调用，排行里会被过滤掉，所以必须在后端留全量）
-        models_today = {}
-        for r in today_recs:
-            m = _friendly_model(r["model"])
-            e = models_today.setdefault(m, {"name": m, "points": 0.0, "calls": 0})
-            e["points"] += r["credit"]
-            e["calls"] += 1
+        # 近 7 天模型序列（模型是计费主体，归因 100% 准确）
+        top_models = [k for k, v in sorted(week_models.items(), key=lambda kv: -kv[1]) if v > 0][:5]
+        model_defs = [{"key": k, "name": k, "tone": TONE_ORDER[i % len(TONE_ORDER)]}
+                      for i, k in enumerate(top_models)]
 
-        # 今日按用途（会话 / 话题 / 其它）
-        purposes_today = {}
-        for r in today_recs:
-            key = (r.get("purpose") or "会话").strip() or "会话"
-            e = purposes_today.setdefault(key, {"name": key, "points": 0.0, "calls": 0})
-            e["points"] += r["credit"]
-            e["calls"] += 1
+        def m_of(name):
+            return name if name in top_models else "其他"
 
-        # 今日按项目：模型只有一两个时，项目维度才是真正有信息量的那一层
-        projects_today = {}
-        for r in today_recs:
-            p = proj_name(r)
-            e = projects_today.setdefault(p, {"name": p, "points": 0.0, "calls": 0, "tokens": 0})
-            e["points"] += r["credit"]
-            e["calls"] += 1
-            e["tokens"] += r.get("tokens") or 0
-
-        # 今日最贵的一次调用
-        top_call = None
-        for r in today_recs:
-            if top_call is None or r["credit"] > top_call["credit"]:
-                top_call = r
-
-        # 近 N 天按模型：首末使用、免费次数、单次均成本
-        models_deep = {}
+        week_vals = {}
         for r in records:
-            m = _friendly_model(r["model"])
-            e = models_deep.setdefault(m, {"name": m, "points": 0.0, "calls": 0,
-                                           "freeCalls": 0, "first": r["ts"], "last": r["ts"]})
-            e["points"] += r["credit"]
-            e["calls"] += 1
-            if r["credit"] <= 0:
-                e["freeCalls"] += 1
-            e["first"] = min(e["first"], r["ts"])
-            e["last"] = max(e["last"], r["ts"])
+            d = r["_d"]
+            if (today - d).days < 7:
+                vals = week_vals.setdefault(d, defaultdict(float))
+                vals[m_of(r["_model"])] += r["credit"]
 
-        # 近 N 天按项目：活跃天数、主要模型
-        proj_deep = {}
-        for r in records:
-            p = proj_name(r)
-            e = proj_deep.setdefault(p, {"name": p, "points": 0.0, "calls": 0,
-                                         "days": set(), "models": defaultdict(float)})
-            e["points"] += r["credit"]
-            e["calls"] += 1
-            e["days"].add(dt.datetime.fromtimestamp(r["ts"] / 1000).date())
-            e["models"][_friendly_model(r["model"])] += r["credit"]
+        week = []
+        for i in range(6, -1, -1):
+            d = today - dt.timedelta(days=i)
+            vals = week_vals.get(d) or {}
+            total_d = sum(vals.values())
+            week.append({
+                "date": d.strftime("%m-%d"),
+                "weekday": "日一二三四五六"[d.isoweekday() % 7],
+                "total": round(total_d, 2),
+                "values": [round(vals.get(k, 0), 2) for k in top_models],
+                "isToday": i == 0,
+            })
 
         # 逐日 × 小时 热力：行是具体日期（带星期），不再是"周一周二"这种
         # 聚合行 —— 30 天里的"周一"其实是 4 个不同的日子，没法对应。
@@ -870,67 +933,36 @@ class UsageService:
             else:
                 start = today - dt.timedelta(days=29)
             rows = []
+            idx = {}
             k = start
             while k <= today:
-                rows.append({"date": k.strftime("%m-%d"),
-                             "wd": "一二三四五六日"[k.weekday()],
-                             "hours": [0.0] * 24})
+                row = {"date": k.strftime("%m-%d"),
+                       "wd": "一二三四五六日"[k.weekday()],
+                       "hours": [0.0] * 24}
+                rows.append(row)
+                idx[k] = row
                 k += dt.timedelta(days=1)
-            idx = {r["date"]: r for r in rows}
             for r in records:
-                t = dt.datetime.fromtimestamp(r["ts"] / 1000)
-                row = idx.get(t.strftime("%m-%d"))
-                if row is None or t.date() > today:
+                d = r["_d"]
+                # 用完整日期而不是 MM-DD 查表：去年同月同日不能被算进今年这一格
+                row = idx.get(d)
+                if row is None:
                     continue
-                if month:
-                    if t.year != now.year or t.month != now.month:
-                        continue
-                elif days and (today - t.date()).days >= days:
-                    continue
-                row["hours"][t.hour] += r["credit"]
+                row["hours"][r["_h"]] += r["credit"]
             for r in rows:
                 r["hours"] = [round(v, 2) for v in r["hours"]]
             return rows
 
-        # 近 7 天模型序列（模型是计费主体，归因 100% 准确）
-        week_models = defaultdict(float)
-        for r in records:
-            d = dt.datetime.fromtimestamp(r["ts"] / 1000).date()
-            if (today - d).days < 7:
-                week_models[_friendly_model(r["model"])] += r["credit"]
-        top_models = [k for k, v in sorted(week_models.items(), key=lambda kv: -kv[1]) if v > 0][:5]
-        model_defs = [{"key": k, "name": k, "tone": TONE_ORDER[i % len(TONE_ORDER)]}
-                      for i, k in enumerate(top_models)]
-
-        def m_of(name):
-            return name if name in top_models else "其他"
-
-        week = []
-        for i in range(6, -1, -1):
-            d = today - dt.timedelta(days=i)
-            vals = defaultdict(float)
-            for r in records:
-                if dt.datetime.fromtimestamp(r["ts"] / 1000).date() == d:
-                    vals[m_of(_friendly_model(r["model"]))] += r["credit"]
-            total_d = sum(vals.values())
-            week.append({
-                "date": d.strftime("%m-%d"),
-                "weekday": "日一二三四五六"[d.isoweekday() % 7],
-                "total": round(total_d, 2),
-                "values": [round(vals.get(k, 0), 2) for k in top_models],
-                "isToday": i == 0,
-            })
-
         # 热力：项目 × 小时（项目取 cwd，归因同样精确）
         heat_projects = [n for n, v in sorted(by_proj.items(), key=lambda kv: -kv[1]) if v > 0][:5]
+        heat_set = set(heat_projects)
+        heat_cells = {name: [0.0] * 24 for name in heat_projects}
+        for r in today_recs:
+            if r["_proj"] in heat_set:
+                heat_cells[r["_proj"]][r["_h"]] += r["credit"]
         heat = []
         for name in heat_projects:
-            row = []
-            for h in range(24):
-                v = sum(r["credit"] for r in today_recs
-                        if dt.datetime.fromtimestamp(r["ts"] / 1000).hour == h
-                        and proj_name(r) == name)
-                row.append(round(v, 2))
+            row = [round(v, 2) for v in heat_cells[name]]
             heat.append({"name": name, "tone": "c1", "values": row, "points": round(sum(row), 2)})
         for i, row in enumerate(heat):
             row["tone"] = TONE_ORDER[i % len(TONE_ORDER)]
@@ -941,15 +973,14 @@ class UsageService:
         # 条数太少会在高强度使用时补不全（一次对话可能产生几十条模型调用）。
         ledger = []
         for r in sorted(records, key=lambda x: -x["ts"])[:240]:
-            t = dt.datetime.fromtimestamp(r["ts"] / 1000)
             ledger.append({
                 "id": str(r["ts"]) + r["model"],
-                "time": t.strftime("%Y-%m-%dT%H:%M:%S"),
+                "time": r["_dt"].strftime("%Y-%m-%dT%H:%M:%S"),
                 "type": "consume",
                 "points": round(r["credit"], 2),
-                "model": _friendly_model(r["model"]),
-                "task": _tool_group(r["tool"], r["type"], r["role"]),
-                "project": proj_name(r),
+                "model": r["_model"],
+                "task": r["_tool"],
+                "project": r["_proj"],
                 "tokens": r["tokens"],
                 "requests": 1,
                 "tone": "c1",
@@ -997,7 +1028,7 @@ class UsageService:
                 insights.append({
                     "icon": "i-chart",
                     "title": "模型消耗结构",
-                    "text": f"<b>{top['name']}</b> 占今日 <b>{top['share'] * 100:.1f}%</b>（{top['points']:.2f} 分），"
+                    "text": f"<b>{html.escape(str(top['name']), quote=False)}</b> 占今日 <b>{top['share'] * 100:.1f}%</b>（{top['points']:.2f} 分），"
                             f"今日共涉及 <b>{len(tasks)}</b> 类调用。",
                 })
         else:
@@ -1128,6 +1159,17 @@ class UsageService:
         因此结果必须标注为「数据库估算」，不能当作精确流水展示。
         """
         data = self._empty()
+        if not isinstance(summary, dict):
+            summary = {}
+        if summary.get("ok") is False:
+            err = str(summary.get("error") or "读取 workbuddy.db 失败")[:160]
+            data["meta"].update({"source": "db", "sourceKind": "db",
+                                 "sourcePath": self.source.get("db") or "",
+                                 "sourceNote": err, "error": err})
+            data["insights"] = [{"icon": "i-alert", "title": "数据库读取失败",
+                                 "text": "已尝试用 <b>workbuddy.db</b> 兜底，但快照读取失败：" + html.escape(err, quote=False)
+                                         + "。请检查数据库是否被占用，或到「设置 → 数据源」重新选择目录。"}]
+            return data
         by_day = {}
         for rec in (summary.get("daily") or []):
             raw = str(rec.get("date") or "")

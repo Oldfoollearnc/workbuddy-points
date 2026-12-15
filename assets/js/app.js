@@ -207,7 +207,7 @@
     return false;
   }
 
-  const hasQuota = () => !!(effAccount() && effAccount().configured);
+  const hasQuota = () => { const a = effAccount(); return !!(a && a.configured); };
 
   /** 换数据目录 / 手动同步后统一刷一次（本地 + 云端 + 重绘） */
   async function reloadAll() {
@@ -255,6 +255,10 @@
     syncStatusbar();
     if (state.mode === 'popup') renderPopup();
     else if (state.mode === 'mini') renderMini();
+    else if (state.mode === 'main') {
+      // 主窗顶部的提示条/引导也依赖账号状态，不能等下一次整页渲染才更新
+      try { safeRender('提示条', () => renderNotice(todayStat())); } catch (e) { /* ignore */ }
+    }
   }
 
   /** 同步成功后：数据 + 界面一起刷新（Python 主动调用，不等轮询） */
@@ -376,7 +380,7 @@
     savePrefs();
     document.documentElement.setAttribute('data-motion', prefs.motion);
     if (themeChanged) { ui.lastPainted = null; paintTheme(resolved(), true, true); }
-    if (state.mode === 'main') renderSettings();
+    if (state.mode === 'main' && (state.view === 'account' || state.view === 'settings')) renderSettings();
     renderQuotaSurfaces();
     return true;
   }
@@ -433,6 +437,14 @@
    */
   function countUp(node, target, opts) {
     if (!node) return;
+    // 连续两次渲染时，上一轮的 rAF / 看门狗可能还在跑，会把新值覆盖成旧目标。
+    // 每个节点只允许一个进行中的动画，先取消旧的。
+    if (node.__cu) {
+      node.__cu.cancelled = true;
+      if (node.__cu.raf) cancelAnimationFrame(node.__cu.raf);
+      if (node.__cu.tim) clearTimeout(node.__cu.tim);
+      node.__cu = null;
+    }
     const o = opts || {};
     const format = o.format || (v => F.fmt(v, o.decimals || 0));
     const to = Number(target) || 0;
@@ -445,18 +457,23 @@
       node.textContent = format(to);
       return;
     }
-    const dur = 420;
+    const dur = Math.max(0, Number(o.duration) || 420);
     const t0 = performance.now();
+    const st = { cancelled: false, raf: 0, tim: 0 };
+    node.__cu = st;
     const step = t => {
+      if (st.cancelled) return;
       // rAF 回调的时间戳是"这一帧开始"的时刻，可能早于调用 countUp 的 t0，
       // 不夹住会让 p 变成负数，数字会先甩出一个负值（实测出现 -6,253）。
       const p = Math.min(1, Math.max(0, (t - t0) / dur));
       const e = 1 - Math.pow(1 - p, 3);
       node.textContent = format(from + (to - from) * e);
-      if (p < 1) requestAnimationFrame(step);
+      if (p < 1) st.raf = requestAnimationFrame(step);
     };
-    requestAnimationFrame(step);
-    setTimeout(() => { node.textContent = format(to); }, dur + 120);   // 看门狗
+    st.raf = requestAnimationFrame(step);
+    st.tim = setTimeout(() => {          // 看门狗
+      if (!st.cancelled) { st.cancelled = true; node.textContent = format(to); }
+    }, dur + 120);
   }
 
   /* ---------------- 窗口出现时的入场动效 ---------------- */
@@ -644,7 +661,8 @@
   /** 只重画图表，不重建 DOM：窗口缩放走这条，比整页重渲染便宜一个量级 */
   function redrawCharts() {
     $$('[data-chart]').forEach(el => {
-      if (typeof el.__draw === 'function' && el.isConnected) el.__draw();
+      // 隐藏视图里的图表宽度是 0：重画只会清空 SVG 然后提前返回，等切页时再画
+      if (typeof el.__draw === 'function' && el.isConnected && el.clientWidth > 0) el.__draw();
     });
   }
 
@@ -1089,6 +1107,7 @@
   /* ---------------- 卡片详情浮层 ---------------- */
 
   let detailOpen = false;
+  let detailCloseTimer = 0;
 
   function detailEmpty(text) {
     return `<div class="detail-empty">${esc(text || '当前范围内没有记录')}</div>`;
@@ -1374,6 +1393,8 @@
   };
 
   function showDetailPanel(title, sub, html) {
+    clearTimeout(detailCloseTimer);
+    detailCloseTimer = 0;
     setText('#detailTitle', title);
     setText('#detailSub', sub || '');
     const body = $('#detailBody');
@@ -1435,9 +1456,12 @@
     detailOpen = false;
     veil.classList.remove('is-in');
     veil.classList.add('is-closing');
-    const done = () => { veil.hidden = true; veil.classList.remove('is-closing'); };
+    const done = () => { detailCloseTimer = 0; if (detailOpen) return; veil.hidden = true; veil.classList.remove('is-closing'); };
     if (motionOff()) done();
-    else setTimeout(done, 180);
+    else {
+      clearTimeout(detailCloseTimer);
+      detailCloseTimer = setTimeout(done, 180);
+    }
   }
 
   /* ---------------- 项目别名 ---------------- */
@@ -1470,7 +1494,9 @@
 
   function renderAliases() {
     const box = $('#aliasList');
-    if (!box || box.closest('[hidden]')) return;      // 入口已隐藏，不再白建 28 行 DOM
+    if (!box || state.view !== 'settings') return;   // 只在设置页渲染，不再白建 28 行 DOM
+    // 用户正在某个别名输入框里编辑：定时刷新/主题切换时不要重建列表把未保存的值冲掉
+    if (box.contains(document.activeElement)) return;
     const all = aliasCandidates();
     const kwEl = $('#aliasSearch');
     const kw = ((kwEl && kwEl.value) || '').trim().toLowerCase();
@@ -1912,6 +1938,8 @@
 
   /* ---------------- 小窗：今日消耗时段分布（复刻总览那张柱状图） ---------------- */
 
+  let popHoursTimer = 0;
+
   /** 与总览「今日消耗时段分布」同一套 C.bar 组件、同一份数据，只是刻度与柱宽按小窗收窄。 */
   function renderPopHours(stat) {
     const s = stat || todayStat();
@@ -1946,11 +1974,14 @@
     box.__draw = paint;
     box.dataset.anim = '0';          // 默认只出终态；小窗弹出时由 replayChart 重绘带生长
     // 小窗首帧容器可能还是 0 高（boot 遮罩 / 布局未定型），量到尺寸再画，最多等 3 秒
+    clearTimeout(popHoursTimer);
     let n = 0;
     const wait = () => {
+      popHoursTimer = 0;
+      if (!box.isConnected) return;
       if (box.clientWidth && box.clientHeight) { paint(); return; }
       if (n++ > 30) return;
-      setTimeout(wait, 100);
+      popHoursTimer = setTimeout(wait, 100);
     };
     wait();
   }
@@ -2259,6 +2290,8 @@
           ? `超预算 ${F.credit(stat.consumed - budget)} 分`
           : `预算 ${F.credit(budget)} · 已用 ${Math.min(999, Math.round(stat.consumed / budget * 100))}%`;
         todayNote.title = `今日预算 ${F.credit(budget)} 分，可在「设置 → 每日积分」里修改`;
+      } else {
+        todayNote.className = 'muted';
       }
       const card = todayNote.closest ? todayNote.closest('.kpi') : null;
       if (card) card.classList.toggle('is-over', budget > 0 && stat.consumed > budget);
@@ -2663,12 +2696,16 @@
   }
 
   let rpDrag = false;
-  window.addEventListener('pointerup', () => { rpDrag = false; });
+  window.addEventListener('pointerup', () => {
+    if (!rpDrag) return;
+    rpDrag = false;
+    renderLocalCard();          // 拖动过程中只更新日历，松手后再算一次卡片聚合
+  });
 
-  function applyRange(sel) {
+  function applyRange(sel, skipCard) {
     state.localSel = sel;
     state.localRange = 'custom';
-    renderLocalCard();
+    if (!skipCard) renderLocalCard();
     const btn = $('#lcPick');
     if (btn) btn.classList.add('is-on');
   }
@@ -2767,7 +2804,7 @@
       if (!c) return;
       const cur = state.localSel || {};
       if (c.dataset.d === cur.end) return;
-      applyRange({ start: cur.start || c.dataset.d, end: c.dataset.d });
+      applyRange({ start: cur.start || c.dataset.d, end: c.dataset.d }, true);
       rpRender();
     });
   }
@@ -3278,7 +3315,7 @@
   function ledgerAll() {
     const cloud = cloudLedgerRows();
     const tail = cloud ? localTail() : [];
-    const src = cloud ? cloud.concat(tail) : (D.ledger || []);
+    const src = cloud ? cloud.concat(tail) : (D.ledger || []).slice();
     ledgerSource = cloud ? 'cloud+local' : 'local';
     ledgerCounts = { cloud: cloud ? cloud.length : 0, local: cloud ? tail.length : src.length };
     src.sort((a, b) => new Date(b.time).getTime() - new Date(a.time).getTime());
@@ -3752,7 +3789,13 @@
       titleEl.classList.add('is-swap');
     }
     $$('.view').forEach(v => v.classList.toggle('is-active', v.dataset.view === view));
-    $('#views').scrollTop = 0;
+    const viewsBody = $('#views');
+    if (viewsBody) {
+      // CSS 里有 scroll-behavior: smooth，直接改 scrollTop 会从旧位置滑回顶部；
+      // 切页要立刻回到顶部。
+      try { viewsBody.scrollTo({ top: 0, behavior: 'instant' }); }
+      catch (e) { viewsBody.scrollTop = 0; }
+    }
     // 换页 = 图表重新长一次（进视野的会在 renderActive 末尾被 replay）
     resetChartPlayed();
     if (view === 'ledger') {          // 流水页每次进来重新展开、重新入场
@@ -4442,24 +4485,29 @@
     });
 
     const cl = $('#cloudLogin');
+    let loginPollTimer = 0;
     if (cl) cl.addEventListener('click', async () => {
       const r = await bridge.call('account_login');
       if (r && r.ok) {
         ACCOUNT.status = 'logining';
         renderAccountCard();
         toast('已打开登录页，请扫码完成登录');
-        // 轮询账号状态，登录成功后自动刷新界面
+        // 轮询账号状态，登录成功后自动刷新界面。重复点击先清掉旧 timer，
+        // 取消登录/退回未连接也立刻停，别继续空转 2 分钟还叠出多个轮询。
+        if (loginPollTimer) clearInterval(loginPollTimer);
         let tries = 0;
-        const timer = setInterval(async () => {
+        loginPollTimer = setInterval(async () => {
           tries += 1;
           await loadAccount();
           renderAccountCard();
           if (ACCOUNT.status === 'connected') {
-            clearInterval(timer);
+            clearInterval(loginPollTimer);
+            loginPollTimer = 0;
             renderActive(true);
             toast('账号已连接，已读取账号积分');
-          } else if (tries > 40) {
-            clearInterval(timer);
+          } else if (ACCOUNT.status !== 'logining' || tries > 40) {
+            clearInterval(loginPollTimer);
+            loginPollTimer = 0;
           }
         }, 3000);
       } else {
@@ -4826,7 +4874,10 @@
     /* ---------------- 排行行悬停提示（模型 / 项目共用） ---------------- */
 
     /** 排行行悬停内容：消耗 / 占比 / 调用，模型再加 Token 与"每分产出"。 */
+    const rowTipCache = new WeakMap();
     const rowTip = row => {
+      const hit = rowTipCache.get(row);
+      if (hit !== undefined) return hit;
       const rows = [
         `<div class="tt-row"><span class="tt-name">消耗</span><span class="tt-val">${row.dataset.points} 分</span></div>`,
         `<div class="tt-row"><span class="tt-name">占比</span><span class="tt-val">${row.dataset.pct}%</span></div>`,
@@ -4840,7 +4891,9 @@
           rows.push(`<div class="tt-row"><span class="tt-name">每分产出</span><span class="tt-val">${F.fmtWan(Math.round(tk / pts))} Token</span></div>`);
         }
       }
-      return `<div class="tt-title">${esc(row.dataset.name)}</div>${rows.join('')}`;
+      const html = `<div class="tt-title">${esc(row.dataset.name)}</div>${rows.join('')}`;
+      rowTipCache.set(row, html);
+      return html;
     };
 
     document.addEventListener('mouseover', e => {
@@ -4849,13 +4902,17 @@
       C.showTip(rowTip(row), e.clientX, e.clientY);
     });
     document.addEventListener('mousemove', e => {
-      const row = e.target && e.target.closest ? e.target.closest('.rows-row') : null;
-      if (!row || !row.dataset.name) return;
-      C.showTip(rowTip(row), e.clientX, e.clientY);
+      if (e.target && e.target.closest && e.target.closest('.rows-row')) {
+        const row = e.target.closest('.rows-row');
+        if (row && row.dataset.name) C.showTip(rowTip(row), e.clientX, e.clientY);
+      }
     });
     document.addEventListener('mouseout', e => {
       const row = e.target && e.target.closest ? e.target.closest('.rows-row') : null;
-      if (row) C.hideTip();
+      if (!row) return;
+      // 在行内子元素之间移动也会触发冒泡的 mouseout，别把 tooltip 闪灭再重建
+      if (e.relatedTarget && row.contains(e.relatedTarget)) return;
+      C.hideTip();
     });
 
     const noticeLink = $('#noticeSource');
@@ -5015,11 +5072,7 @@
       }, { passive: true });
     }
 
-    if (window.matchMedia) {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)');
-      const handler = () => { if (prefs.theme === 'system') paintTheme(mq.matches ? 'dark' : 'light'); };
-      if (mq.addEventListener) mq.addEventListener('change', handler);
-    }
+    // （系统明暗监听统一在上面注册一次；这里不再重复挂第二个监听器）
 
     window.addEventListener('pywebviewready', () => {
       document.body.classList.add('is-desktop');

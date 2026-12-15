@@ -53,7 +53,7 @@
       if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
       if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
       if (diff < 86400 * 7) return Math.floor(diff / 86400) + ' 天前';
-      return String(input).slice(5, 10);
+      return F.dateKey(new Date(t));
     }
   };
 

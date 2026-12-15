@@ -56,13 +56,14 @@ def clear(path):
     只截断不删文件：还能继续 append，也不用重新判断目录权限。
     """
     try:
-        for p in (path, path + ".1"):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        open(path, "w", encoding="utf-8").close()
+        with _LOCK:
+            for p in (path, path + ".1"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            open(path, "w", encoding="utf-8").close()
         return True
     except Exception:
         return False

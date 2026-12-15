@@ -108,6 +108,16 @@ class TodayCacheTest(unittest.TestCase):
     def test_no_cache_returns_none(self):
         self.assertIsNone(self.service().snapshot()["result"])
 
+    def test_reconcile_server_not_checked_clears_cached_result(self):
+        """服务端明确说今天没签：内存里的旧 result 也要撤掉已签到结论。"""
+        self.write_cache({"state": "idle", "limitReached": False, "reward": 0})
+        svc = self.service()
+        svc._reconcile({"checkin": {"done": False, "error": None}, "travel": {"state": "unknown"}})
+        snap = svc.snapshot()
+        self.assertFalse((snap.get("result") or {}).get("checkedIn"))
+        self.assertFalse(((snap.get("result") or {}).get("checkin") or {}).get("done"))
+        self.assertIsNone(svc.state.get("signedDate"))
+
     def test_claim_not_counted_twice(self):
         """领取金额按天累计：落盘重载后仍是 6，不会变成 12。"""
         svc = self.service()

@@ -51,6 +51,14 @@ COOKIE_DB = os.path.join(BASE, ".webview-profile", "EBWebView", "Default", "Netw
 CDP_PORT = 9333
 COOKIE_DOMAINS = ("workbuddy.cn", "codebuddy.cn", "qq.com", "tencent.com")
 
+
+def _cookie_domain_ok(domain):
+    """域名归属判断：evilworkbuddy.cn 不能被当成 workbuddy.cn。"""
+    host = str(domain or "").strip().lower().lstrip(".")
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in COOKIE_DOMAINS)
+
 LOGIN_URL = ("https://www.workbuddy.cn/login?platform=agents&state=0"
              "&redirect_uri=https%3A%2F%2Fwww.workbuddy.cn%2Fapp")
 ORIGINS = ["https://www.workbuddy.cn", "https://www.codebuddy.cn"]
@@ -102,7 +110,9 @@ SYNC_JS = r"""
           startTime: from + ' 00:00:00', endTime: today + ' 23:59:59',
           pageNum: page, pageSize: 500 });
         if (r.status !== 200) {
-          return { status: r.status, json: r.json, rows: all, total: total, failed: true };
+          // 失败页之前已经拿到的页不能丢：把累计的 all 放进 json 一起带回 Python
+          return { status: r.status, json: { data: { data: all, total: total || all.length } },
+                   rows: all.length, total: total || all.length, failed: true };
         }
         const dd = (r.json && r.json.data) || {};
         total = dd.total || 0;
@@ -500,14 +510,19 @@ class AccountService:
         deadline = time.time() + timeout
         started = time.time()
         detected = False
+        last_hook = 0.0
         try:
             while time.time() < deadline and not self._stop:
                 if gen != self._login_gen:
                     _log("watch login: 已有新的登录会话，本线程退出")
                     return
                 elapsed = time.time() - started
-                time.sleep(1.2 if elapsed < 90 else (2.5 if elapsed < 900 else 10.0))
-                self._install_hook()
+                # 前 60 秒快轮询（1.5 秒级），之后逐步退避，别对一个晾着的登录页
+                # 每 1.2 秒打一次 billing 接口。
+                time.sleep(1.5 if elapsed < 60 else (3.5 if elapsed < 600 else 10.0))
+                if time.time() - last_hook > 15:
+                    last_hook = time.time()
+                    self._install_hook()
                 st = self._console_status()
                 if st != self._last_check:
                     self._last_check = st
@@ -643,9 +658,14 @@ class AccountService:
         if not self.win:
             return -1
         js = ("window.__wbC=0;"
+              "(function(){"
+              "var ctl=typeof AbortController!=='undefined'?new AbortController():null;"
+              "var tm=ctl?setTimeout(function(){try{ctl.abort()}catch(e){}},6000):0;"
               "fetch('/billing/meter/get-user-resource-summary',{method:'POST',credentials:'include',"
               "headers:{'content-type':'application/json',accept:'application/json','x-client-platform':'web'},"
-              "body:'{}'}).then(r=>{window.__wbC=r.status;return r.status}).catch(()=>{window.__wbC=-1;return -1})")
+              "body:'{}',signal:ctl?ctl.signal:undefined}).then(function(r){clearTimeout(tm);window.__wbC=r.status;return r.status})"
+              ".catch(function(){clearTimeout(tm);window.__wbC=-1;return -1});"
+              "})()")
         try:
             self.win.evaluate_js(js)
             for _ in range(18):
@@ -715,7 +735,7 @@ class AccountService:
                 continue
             for name, m in items:
                 domain = str(m.get("domain") or "")
-                if not any(d in domain for d in COOKIE_DOMAINS):
+                if not _cookie_domain_ok(domain):
                     continue
                 try:
                     out.append({
@@ -772,7 +792,7 @@ class AccountService:
                                 cookies = (r.get("result") or {}).get("cookies") or []
                                 break
                         keep = [c for c in cookies
-                                if any(d in (c.get("domain") or "") for d in COOKIE_DOMAINS)]
+                                if _cookie_domain_ok(c.get("domain"))]
                     except Exception as e:
                         _log(f"save_session cdp error: {e}")
                     finally:
@@ -1204,10 +1224,16 @@ class AccountService:
             _log("revalidate -> expired (confirmed %s)" % st)
             return False
         if st == 200:
+            recovered = False
             with self.lock:
                 if self.state.get("status") == "expired":
                     self.state["status"] = "connected"
                     self.state["lastError"] = None
+                    recovered = True
+            if recovered:
+                self._expired_notified = False
+                self._save_cache()
+                threading.Thread(target=self._fire_status, daemon=True).start()
             return True
         return bool(self.state.get("status") == "connected")
 
@@ -1631,6 +1657,11 @@ class AccountService:
         httpOnly Cookie 当前页面删不掉：留一个标记，下次启动时从 Cookie 库里清掉。
         """
         got = self._sync_lock.acquire(timeout=15)
+        if not got:
+            # 正在同步时不能清空：同步完成后会把账号数据重新写回并删掉 logout 标记。
+            return {"ok": False, "busy": True,
+                    "error": "正在同步云端数据，大约几秒后再退出登录",
+                    "state": self.snapshot()}
         try:
             with self.lock:
                 self.state.update({"status": "disconnected", "user": None, "cloud": None,
@@ -1640,6 +1671,7 @@ class AccountService:
                                    "usageRows": [],
                                    "usageBase": [],
                                    "lastSync": None, "lastError": None,
+                                   "softFail": None, "failStreak": 0, "suspect": False,
                                    "sessionExpiresAt": None, "autoLogin": False})
                 keep = {k: self.state[k] for k in ("interval", "autoLogin")}
             # 与同步完成后的 save_session 线程互斥：否则刚删掉的 session.bin

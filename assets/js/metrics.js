@@ -399,14 +399,13 @@
    * 注意：这只是**下限** —— 本机 JSONL 可能只保留了部分会话，
    * 实际未入账金额可能更高。界面文案要按"至少"来表述。
    */
-  const PENDING_MAX_H = 72;   // 服务端只带回最近 72 小时的本地逐笔
-
   function pendingSinceSync() {
     const { D, ACCOUNT } = ctx();
     if (!ACCOUNT || ACCOUNT.status !== 'connected' || !ACCOUNT.lastSync) return 0;
     const since = new Date(String(ACCOUNT.lastSync).replace(' ', 'T')).getTime();
     if (!since || isNaN(since)) return 0;
-    if (Date.now() - since > PENDING_MAX_H * 3600000) return 0;
+    // 不因为上次同步超过 72 小时就直接归零：D.recent 至少覆盖最近 72 小时的
+    // 本机消耗，仍是一个有效的未入账下限（与 localTail 口径一致）。
     const src = (D.recent && D.recent.length)
       ? D.recent
       : (D.ledger || []).map(e => [new Date(e.time).getTime(), Number(e.points) || 0]);
@@ -476,17 +475,23 @@
         if (t) lmap[dayKeyOf(t)] = Number(d.consumed) || 0;
       });
 
-      let sum = todayStat().consumed;
-      for (let d = startOfDay(from); d < today; d = addDays(d, 1)) {
-        const key = dayKeyOf(d);
-        sum += (cmap[key] != null ? cmap[key] : (lmap[key] || 0));
-      }
-      // lastSync 之后、今天之前的本机记录还没进云端，单独补上（今天的已经算在 todayStat 里）
+      // lastSync 之后、今天之前的本机记录还没进云端，按天归集。
+      // 只往「有云端日聚合」的天上补：云端缺某天时用 lmap 整天兜底，lmap 本身
+      // 已经包含当天全部本机记录，再叠一遍 tail 会把同一天算两次。
+      const tailByDay = {};
       localTail().forEach(e => {
         const t = e.time instanceof Date ? e.time : new Date(e.time);
         if (isNaN(t.getTime()) || t >= today || t < from) return;
-        sum += Number(e.points) || 0;
+        const key = dayKeyOf(t);
+        tailByDay[key] = (tailByDay[key] || 0) + (Number(e.points) || 0);
       });
+
+      let sum = todayStat().consumed;
+      for (let d = startOfDay(from); d < today; d = addDays(d, 1)) {
+        const key = dayKeyOf(d);
+        if (cmap[key] != null) sum += cmap[key] + (tailByDay[key] || 0);
+        else sum += (lmap[key] || 0);
+      }
       return { sum: round2(sum), from };
     }
 

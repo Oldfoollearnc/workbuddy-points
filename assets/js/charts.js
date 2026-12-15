@@ -32,9 +32,20 @@
     return n;
   };
 
+  // getComputedStyle 会触发样式读取，图表绘制时一屏要调用几十次；按主题缓存，
+  // 主题切换（data-theme 变化）时自动失效重建。
+  let tokenTheme = null;
+  const tokenVals = {};
   function token(name, fallback) {
-    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-    return v || fallback;
+    const theme = document.documentElement.getAttribute('data-theme') || '';
+    if (theme !== tokenTheme) {
+      tokenTheme = theme;
+      for (const k of Object.keys(tokenVals)) delete tokenVals[k];
+    }
+    if (name in tokenVals) return tokenVals[name];
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+    tokenVals[name] = v;
+    return v;
   }
   function palette() {
     return ['--c1', '--c2', '--c3', '--c4', '--c5', '--c6'].map(v => token(v, '#2563eb'));
@@ -173,12 +184,22 @@
   const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g,
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+  let tipHtml = '';
+  let tipW = 0, tipH = 0;
+
   function showTip(html, x, y) {
     const t = tipNode();
     if (!t) return;
-    t.innerHTML = html;
-    t.classList.add('is-on');
-    const w = t.offsetWidth, hh = t.offsetHeight;
+    // mousemove 每一帧都会调到这里：内容没变时不要反复 innerHTML（重解析 DOM）
+    // 和 offsetWidth/offsetHeight（强制布局）。只更新坐标，跟手且不卡。
+    if (html !== tipHtml || !t.classList.contains('is-on')) {
+      t.innerHTML = html;
+      tipHtml = html;
+      t.classList.add('is-on');
+      tipW = t.offsetWidth;
+      tipH = t.offsetHeight;
+    }
+    const w = tipW, hh = tipH;
     let left = x + 16;
     let top = y - hh - 14;
     if (left + w > window.innerWidth - 10) left = x - w - 16;
@@ -197,7 +218,8 @@
   function tipRows(rows) {
     return rows.map(r => {
       if (r.hr) return '<div style="height:1px;background:rgba(255,255,255,.12);margin:5px 0"></div>';
-      return `<div class="tt-row">${r.color ? `<i class="tt-dot" style="background:${r.color}"></i>` : ''}<span class="tt-name">${r.name}</span><span class="tt-val">${r.value}</span>${r.pct ? `<span class="tt-pct">${r.pct}</span>` : ''}</div>`;
+      const color = /^[#(),.%\w\s-]+$/.test(String(r.color || '')) ? r.color : '';
+      return `<div class="tt-row">${color ? `<i class="tt-dot" style="background:${color}"></i>` : ''}<span class="tt-name">${esc(r.name)}</span><span class="tt-val">${esc(r.value)}</span>${r.pct ? `<span class="tt-pct">${esc(r.pct)}</span>` : ''}</div>`;
     }).join('');
   }
 
@@ -282,10 +304,10 @@
             { name: '占比', value: pct(total / (cfg.sum || totals.reduce((a, b) => a + b, 0) || 1)) }
           ];
         hit.addEventListener('mouseenter', ev => {
-          showTip(`<div class="tt-title">${d.tipTitle || d.label}</div>${tipRows(rows)}`, ev.clientX, ev.clientY);
+          showTip(`<div class="tt-title">${esc(d.tipTitle || d.label)}</div>${tipRows(rows)}`, ev.clientX, ev.clientY);
           g.style.opacity = '.82';
         });
-        hit.addEventListener('mousemove', ev => showTip(`<div class="tt-title">${d.tipTitle || d.label}</div>${tipRows(rows)}`, ev.clientX, ev.clientY));
+        hit.addEventListener('mousemove', ev => showTip(`<div class="tt-title">${esc(d.tipTitle || d.label)}</div>${tipRows(rows)}`, ev.clientX, ev.clientY));
         hit.addEventListener('mouseleave', () => { hideTip(); g.style.opacity = '1'; });
 
         // 数值标注
@@ -388,7 +410,7 @@
           { color: token('--c3'), name: cfg.lineName || '累计', value: fmt(line[i]) + ' 分' }
         ];
         hit.addEventListener('mouseenter', ev => {
-          showTip(`<div class="tt-title">${lb} ${day.weekday ? '周' + day.weekday : ''}</div>${tipRows(rows)}`, ev.clientX, ev.clientY);
+          showTip(`<div class="tt-title">${esc(lb)} ${day.weekday ? '周' + esc(day.weekday) : ''}</div>${tipRows(rows)}`, ev.clientX, ev.clientY);
           guide.setAttribute('opacity', '1');
           guide.setAttribute('x1', pad.l + bandW * i + bandW / 2);
           guide.setAttribute('x2', pad.l + bandW * i + bandW / 2);
@@ -396,7 +418,7 @@
           dot.setAttribute('cy', yLine(line[i]));
           dot.setAttribute('opacity', '1');
         });
-        hit.addEventListener('mousemove', ev => showTip(`<div class="tt-title">${lb} ${day.weekday ? '周' + day.weekday : ''}</div>${tipRows(rows)}`, ev.clientX, ev.clientY));
+        hit.addEventListener('mousemove', ev => showTip(`<div class="tt-title">${esc(lb)} ${day.weekday ? '周' + esc(day.weekday) : ''}</div>${tipRows(rows)}`, ev.clientX, ev.clientY));
         hit.addEventListener('mouseleave', () => { hideTip(); guide.setAttribute('opacity', '0'); dot.setAttribute('opacity', '0'); });
 
         if (cfg.xLabels && (i % cfg.xLabels === 0 || i === n - 1)) {
@@ -517,7 +539,7 @@
               stroke: 'var(--axis)', 'stroke-width': 0.8, opacity: 0
             }, svg);
             const t = txt(svg, ox + (cos >= 0 ? 3 : -3), oy + 2.8, label,
-              cos >= 0 ? 'start' : 'end');
+              'ax-label', cos >= 0 ? 'start' : 'end');
             t.style.fontSize = Math.max(8, size * .045) + 'px';
             t.style.fill = 'var(--text-3)';
             t.setAttribute('opacity', '0');
@@ -915,15 +937,17 @@
         ];
         const title = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} 周${wd}${future ? ' · 未到' : ''}${rec && rec.src === 'local' ? ' · 本机记录' : ''}`;
         rect.addEventListener('mouseenter', ev => {
-          showTip(`<div class="tt-title">${title}</div>${tipRows(rowsTip)}`, ev.clientX, ev.clientY);
+          showTip(`<div class="tt-title">${esc(title)}</div>${tipRows(rowsTip)}`, ev.clientX, ev.clientY);
           if (glowOn) focus(rect.__cell);
         });
-        rect.addEventListener('mousemove', ev => showTip(`<div class="tt-title">${title}</div>${tipRows(rowsTip)}`, ev.clientX, ev.clientY));
+        rect.addEventListener('mousemove', ev => showTip(`<div class="tt-title">${esc(title)}</div>${tipRows(rowsTip)}`, ev.clientX, ev.clientY));
         // 点某天 → 外层跳去流水并按这天筛好（日历只负责报坐标，不关心业务）
         // 未来日期不可点：点了只会跳到一个空流水。
         if (!future) {
           rect.style.cursor = 'pointer';
-          rect.addEventListener('click', () => {
+          rect.addEventListener('click', e => {
+            // 日历格点击会跳去流水页；必须阻止冒泡，否则会同时触发外层卡片的详情浮层
+            e.stopPropagation();
             if (typeof cfg.onPick === 'function') cfg.onPick(key, rec || null);
           });
         }

@@ -506,6 +506,8 @@ def set_clipboard(text):
         kernel32.GlobalLock.restype = ctypes.c_void_p
         kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
         kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
         user32.OpenClipboard.argtypes = [wintypes.HWND]
         user32.EmptyClipboard.argtypes = []
         user32.SetClipboardData.restype = wintypes.HANDLE
@@ -522,6 +524,8 @@ def set_clipboard(text):
         time.sleep(0.05)
     if not opened:
         return False
+    h = 0
+    transferred = False
     try:
         user32.EmptyClipboard()
         h = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(data))
@@ -530,16 +534,24 @@ def set_clipboard(text):
         p = kernel32.GlobalLock(h)
         if not p:
             return False
-        ctypes.memmove(p, data, len(data))
-        kernel32.GlobalUnlock(h)
+        try:
+            ctypes.memmove(p, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(h)
         # 成功后内存归系统所有，不能再 GlobalFree
         if not user32.SetClipboardData(CF_UNICODETEXT, h):
             return False
+        transferred = True
         return True
     except Exception as e:
         _log("set_clipboard error: %s" % e)
         return False
     finally:
+        if h and not transferred:
+            try:
+                kernel32.GlobalFree(h)
+            except Exception:
+                pass
         try:
             user32.CloseClipboard()
         except Exception:
@@ -563,6 +575,10 @@ def signal_show():
     try:
         kernel32.OpenEventW.restype = wintypes.HANDLE
         kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         h = kernel32.OpenEventW(0x0002, False, SHOW_EVENT)   # EVENT_MODIFY_STATE
         if not h:
             return False

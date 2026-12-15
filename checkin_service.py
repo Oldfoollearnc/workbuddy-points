@@ -434,22 +434,62 @@ class CheckinService:
             _log("checkin ensure_page skipped: 用户正在扫码登录，不打断登录页")
             return self._page_ready() and ("/login" not in (self.account._href() or ""))
 
+        win = self.account.win
+        if not win:
+            return False
         done = threading.Event()
+        failed = []
+
+        # pywebview 的 load_url 是异步的：返回时页面还没开始导航。有 events.loaded
+        # 就以加载完成事件为准；否则退回轮询页面状态（测试假窗口）。
+        loaded = getattr(getattr(win, "events", None), "loaded", None)
+        use_loaded = loaded is not None and hasattr(loaded, "wait")
+        if use_loaded:
+            try:
+                if hasattr(loaded, "clear"):
+                    loaded.clear()
+            except Exception:
+                pass
 
         def _nav():
             try:
-                self.account.win.load_url(ORIGIN + PROFILE_PATH)
+                win.load_url(ORIGIN + PROFILE_PATH)
             except Exception as e:
+                failed.append(str(e))
                 _log("checkin ensure_page load_url failed: %s" % e)
             finally:
                 done.set()
 
+        started = time.time()
         threading.Thread(target=_nav, daemon=True).start()
-        deadline = time.time() + timeout
+        deadline = started + timeout
+        if use_loaded:
+            got = loaded.wait(max(0.0, deadline - time.time()))
+            if failed:
+                return False
+            if not got:
+                _log("checkin ensure_page load timeout (%.0fs)" % (time.time() - started))
+                return False
+            # 加载事件后再确认页面已离开 /login；最多补等 1 秒
+            extra = min(deadline + 1.0, time.time() + 1.0)
+            while time.time() < extra:
+                if self._page_ready():
+                    return True
+                time.sleep(0.1)
+            ok = self._page_ready()
+            if not ok:
+                _log("checkin ensure_page not ready after load (%.0fs)" % (time.time() - started))
+            return ok
         while time.time() < deadline:
-            if done.is_set() or self._page_ready():
-                return self._page_ready()
-            time.sleep(0.3)
+            if done.is_set():
+                if failed:
+                    return False
+                if self._page_ready():
+                    return True
+                # 没有 loaded 事件时，至少给异步导航一点起步时间（force 重载）
+                if force and time.time() - started >= 0.2 and self._page_ready():
+                    return True
+            time.sleep(0.1)
         _log("checkin ensure_page timeout (%.0fs)" % timeout)
         return self._page_ready()
 
@@ -526,8 +566,8 @@ class CheckinService:
                 self._tasks_ready.clear()
 
         if waiter:
-            # 等第一个请求结束；最多 12 秒，超时就如实说忙，不阻塞界面。
-            self._tasks_ready.wait(12)
+            # 等第一个请求结束；最多 20 秒，超时就如实说忙，不阻塞界面。
+            self._tasks_ready.wait(20)
             with self.lock:
                 cached = self._tasks.get("data")
             if cached:
@@ -537,7 +577,14 @@ class CheckinService:
                     "todoCredit": 0, "dueSoon": [], "error": "任务正在读取，稍后再看"}
 
         try:
-            data = self._fetch_tasks()
+            try:
+                data = self._fetch_tasks()
+            except Exception as e:
+                _log("tasks fetch error: %s" % e)
+                data = {"ok": False, "at": dt.datetime.now().strftime("%H:%M"),
+                        "completed": 0, "total": 0, "claimedCredit": 0,
+                        "todoCredit": 0, "dueSoon": [],
+                        "error": "任务读取失败：%s" % str(e)[:80]}
             if data.get("ok"):
                 with self.lock:
                     self._tasks = {"at": now, "data": data}
@@ -582,15 +629,27 @@ class CheckinService:
             if not isinstance(items, list):
                 out["error"] = "任务数据格式异常"
                 return out
+            items = [t for t in items if isinstance(t, dict)]
             today = dt.date.today()
             done, todo, due = [], [], []
+            claimed_total = 0.0
+            todo_total = 0.0
+
+            def _n(v):
+                try:
+                    return float(str(v).replace(",", "").strip() or 0)
+                except Exception:
+                    return 0.0
+
             for t in items:
-                credit = t.get("reward_credit") or 0
-                if (t.get("accept_status") or "") == "claimed":
+                credit = _n(t.get("reward_credit"))
+                if str(t.get("accept_status") or "") == "claimed":
                     done.append(t)
+                    claimed_total += credit
                     continue
                 todo.append(t)
-                end = (t.get("valid_end") or "")[:10]
+                todo_total += credit
+                end = str(t.get("valid_end") or "")[:10]
                 if not end:
                     continue
                 try:
@@ -607,8 +666,8 @@ class CheckinService:
                 "ok": True,
                 "completed": len(done),
                 "total": len(items),
-                "claimedCredit": round(sum((t.get("reward_credit") or 0) for t in done), 2),
-                "todoCredit": round(sum((t.get("reward_credit") or 0) for t in todo), 2),
+                "claimedCredit": round(claimed_total, 2),
+                "todoCredit": round(todo_total, 2),
                 "dueSoon": due[:3],
                 "dueCount": len(due),
             })
@@ -617,8 +676,11 @@ class CheckinService:
             if p.get("status") == 200:
                 pd = (p.get("json") or {}).get("data") or {}
                 if pd.get("total"):
-                    out["completed"] = int(pd.get("completed") or out["completed"])
-                    out["total"] = int(pd.get("total"))
+                    try:
+                        out["completed"] = int(pd.get("completed") or out["completed"])
+                        out["total"] = int(pd.get("total"))
+                    except (TypeError, ValueError):
+                        pass
             return out
         finally:
             self.account._sync_lock.release()
@@ -679,26 +741,34 @@ class CheckinService:
             travel = None
             ok = True
             reason = None
+            busy_round = False
             try:
                 if self.options.get("auto", True):
                     snap = self.run(travel_auto=bool(self.options.get("travel", True)),
                                     lock_timeout=8, quiet=True)
-                    res = (snap or {}).get("result") or {}
-                    ok = bool(res.get("ok"))
-                    reason = res.get("reason")
-                    travel = res.get("travel")
-                    if self.on_update:
-                        try:
-                            self.on_update()
-                        except Exception as e:
-                            _log("checkin notify error: %s" % e)
+                    if snap and snap.get("running"):
+                        # 手动签到/上一轮还在跑：run() 返回的是上一轮旧快照，
+                        # 不能拿它算下一轮睡眠，过 30 秒再看。
+                        busy_round = True
+                    else:
+                        res = (snap or {}).get("result") or {}
+                        ok = bool(res.get("ok"))
+                        reason = res.get("reason")
+                        travel = res.get("travel")
+                        if self.on_update:
+                            try:
+                                self.on_update()
+                            except Exception as e:
+                                _log("checkin notify error: %s" % e)
             except Exception as e:
                 ok = False
                 _log("checkin watch error: %s" % e)
 
             # 失败时按 1 → 5 → 15 分钟退避，最多三次；成功立刻清零。
             # 不加这个，一次网络抖动就要等到下个自然节点（可能 4 小时后）。
-            if reason in ("no_account", "logged_out", "login_active", "expired"):
+            if busy_round:
+                wait = 30.0
+            elif reason in ("no_account", "logged_out", "login_active", "expired"):
                 # 没连账号 / 退出登录 / 正在扫码：不是失败，别按 1→5→15 分钟退避空转。
                 wait = 3600.0
             elif not self.options.get("auto", True):
@@ -1047,10 +1117,15 @@ class CheckinService:
                 pick = random.choice(locs)
                 p = self._call(TRAVEL_DEPART, "POST", {"location_id": pick.get("id")})
                 pcode = self._code(p)
-                if p.get("status") == 200 and pcode in (CODE_OK, CODE_ALREADY):
+                if p.get("status") == 200 and pcode == CODE_OK:
                     out["departed"] = True
                     out["location"] = pick.get("name") or ""
                     self._reload_travel(out)
+                elif p.get("status") == 200 and pcode == CODE_ALREADY:
+                    # 服务端说今天已经派过了：可能去了别处/已经领完，以回读的状态为准，
+                    # 不能把本次随机选的 pick 当成真实目的地。
+                    self._reload_travel(out)
+                    out["departed"] = out.get("state") in ("traveling", "arrived")
                 elif p.get("status") == 200 and pcode is None:
                     # 没有结果码：回读状态，只有真的在旅行才敢记"已派出"
                     self._reload_travel(out)
@@ -1277,8 +1352,10 @@ class CheckinService:
         pick = random.choice(locs)
         p = self._call(TRAVEL_DEPART, "POST", {"location_id": pick.get("id")})
         code = self._code(p)
-        if p.get("status") == 200 and code in (CODE_OK, CODE_ALREADY):
+        if p.get("status") == 200 and code == CODE_OK:
             out.update(ok=True, message="猫猫出发去「%s」了" % (pick.get("name") or "旅行"))
+        elif p.get("status") == 200 and code == CODE_ALREADY:
+            out.update(ok=True, message="猫猫今天已经派出过了")
         else:
             out["error"] = self._http_hint(p, "派出猫猫失败")
 
@@ -1287,6 +1364,7 @@ class CheckinService:
         with self.lock:
             t = self._today()
             c = res.get("checkin") or {}
+            truth_not_checked = False
             if not c.get("error") and c.get("done") is True:
                 t["checkedIn"] = True
                 for k in ("streak", "week", "balance"):
@@ -1299,6 +1377,7 @@ class CheckinService:
             elif not c.get("error") and c.get("done") is False:
                 # 服务端明确说没签：本地那条"今天签过"就是错的，撤掉。
                 t["checkedIn"] = False
+                truth_not_checked = True
                 if self.state.get("signedDate") == self._day_key():
                     self.state["signedDate"] = None
 
@@ -1347,6 +1426,11 @@ class CheckinService:
                 rs["date"] = self._day_key()
                 if t.get("checkedIn"):
                     rs["checkedIn"] = True
+                elif truth_not_checked:
+                    rs.pop("checkedIn", None)
+                    rs["checkin"] = {"done": False, "new": False, "gain": 0,
+                                     "message": "今天还没签到", "error": None,
+                                     "skipped": False}
             self._save_cache()
 
     def _note_travel_claim(self, travel):

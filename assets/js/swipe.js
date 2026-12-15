@@ -16,6 +16,7 @@
     if (cards.length < 2) return null;
 
     let index = 0, timer = null, drag = false, startX = 0, startY = 0, dx = 0, axis = '';
+    let edgeTimer = 0;
 
     if (dotsBox) {
       dotsBox.innerHTML = cards.map((_, i) =>
@@ -52,6 +53,8 @@
     /** ms > 0 时用指定时长过渡，用于"回卷"和"点指示点"，避免跨多张的硬切。 */
     function jump(i, ms) {
       if (i === index && !ms) return;
+      clearTimeout(edgeTimer);
+      edgeTimer = 0;
       if (ms) track.style.transitionDuration = ms + 'ms';
       index = i;
       paint();
@@ -73,9 +76,14 @@
 
     function edge(delta) {
       const dir = delta > 0 ? 1 : -1;
+      clearTimeout(edgeTimer);
       track.style.transitionDuration = '110ms';
       track.style.transform = 'translateX(' + (-index * 100 + dir * 1.6) + '%)';
-      setTimeout(() => { track.style.transitionDuration = ''; paint(); }, 130);
+      edgeTimer = setTimeout(() => {
+        edgeTimer = 0;
+        track.style.transitionDuration = '';
+        paint();
+      }, 130);
     }
 
     function restartAuto() {
@@ -112,6 +120,8 @@
     function endDrag() {
       if (!drag) return;
       drag = false;
+      clearTimeout(edgeTimer);
+      edgeTimer = 0;
       root.classList.remove('is-drag');
       const th = (root.clientWidth || 1) * 0.16;
       if (dx < -th) step(1);

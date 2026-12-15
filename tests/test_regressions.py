@@ -48,6 +48,28 @@ class DbFallbackTest(unittest.TestCase):
         self.assertEqual(data["daily"][-1]["consumed"], 88.0)
 
 
+class DbErrorTest(unittest.TestCase):
+    def test_db_failure_surfaces_meta_error(self):
+        svc = U.UsageService.__new__(U.UsageService)
+        svc.source = {"home": "C:/x", "db": "C:/x/workbuddy.db", "note": ""}
+        data = svc._from_db({"ok": False, "error": "database is locked"})
+        self.assertEqual(data["meta"]["error"], "database is locked")
+        self.assertEqual(data["meta"]["source"], "db")
+
+    def test_non_dict_ledger_does_not_break_merge(self):
+        tmp = tempfile.mkdtemp(prefix="wbpts-ledger-")
+        path = os.path.join(tmp, "usage-ledger.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('["not", "a", "dict"]')
+        try:
+            with mock.patch.object(U, "LEDGER_PATH", path):
+                days = U._merge_ledger({dt.date.today(): 5.0},
+                                       {dt.date.today(): 1}, dt.datetime.now())
+            self.assertEqual(days[dt.date.today().isoformat()]["points"], 5.0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class CycleStartTest(unittest.TestCase):
     def test_exhausted_package_start_is_kept(self):
         svc = A.AccountService.__new__(A.AccountService)

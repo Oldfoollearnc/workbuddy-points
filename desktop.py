@@ -184,6 +184,7 @@ def log(msg):
 
 # 上次退出时停在哪个窗口。启动照它开，避免"只想瞄一眼"的人每次都要关一个大窗。
 WIN_STATE = app_paths.data_path("window.json")
+_WIN_STATE_LOCK = threading.Lock()
 
 
 def read_win_state():
@@ -196,13 +197,14 @@ def read_win_state():
 
 def patch_win_state(**kw):
     """往 window.json 里合并几个键（mode / mini 坐标），不覆盖别的状态。"""
-    d = read_win_state()
-    d.update(kw)
-    d["at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        fsutil.save_json(WIN_STATE, d)
-    except Exception as e:
-        log(f"patch_win_state failed: {e}")
+    with _WIN_STATE_LOCK:
+        d = read_win_state()
+        d.update(kw)
+        d["at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            fsutil.save_json(WIN_STATE, d)
+        except Exception as e:
+            log(f"patch_win_state failed: {e}")
 
 
 def read_win_mode():
@@ -1539,9 +1541,8 @@ class Api:
         改成写一个 resetAt 时间戳，聚合时跳过它之前的数据。
         """
         try:
-            p = usage_source.LEDGER_PATH
-            fsutil.save_json(p, {"days": {}, "resetAt": dt.date.today().isoformat()})
-            log("clear_usage_ledger -> resetAt %s" % dt.date.today().isoformat())
+            reset_at = usage_source.clear_ledger()
+            log("clear_usage_ledger -> resetAt %s" % reset_at)
             return {"ok": True}
         except Exception as e:
             log(f"clear_usage_ledger error: {e}")
@@ -2140,19 +2141,22 @@ def main():
 
     def _tray_update():
         """托盘「检查更新」：手动点的就要给结果，不能像设置页那样静默。"""
-        try:
-            Api._update_cache = {"at": 0.0, "data": None}     # 手动点绕过一天缓存
-            r = update_check.check(read_version())
-            if not r.get("ok"):
-                app.notify("检查更新失败：%s" % (r.get("error") or "网络不通"), "warn")
-            elif r.get("hasUpdate"):
-                app.notify("发现新版本 %s（当前 v%s）：设置 → 关于 里下载"
-                           % (r.get("latest"), read_version()), "info")
-            else:
-                app.notify("已经是最新版本 v%s" % read_version(), "info")
-        except Exception as e:
-            log(f"tray update error: {e}")
-            app.notify("检查更新失败，请检查网络或代理", "warn")
+        def _work():
+            try:
+                Api._update_cache = {"at": 0.0, "data": None}     # 手动点绕过一天缓存
+                r = update_check.check(read_version())
+                if not r.get("ok"):
+                    app.notify("检查更新失败：%s" % (r.get("error") or "网络不通"), "warn")
+                elif r.get("hasUpdate"):
+                    app.notify("发现新版本 %s（当前 v%s）：设置 → 关于 里下载"
+                               % (r.get("latest"), read_version()), "info")
+                else:
+                    app.notify("已经是最新版本 v%s" % read_version(), "info")
+            except Exception as e:
+                log(f"tray update error: {e}")
+                app.notify("检查更新失败，请检查网络或代理", "warn")
+        # 托盘消息循环线程不能卡在 8 秒网络超时里，否则菜单/热键全无响应
+        threading.Thread(target=_work, daemon=True).start()
 
     tray = Tray(
         ICON,

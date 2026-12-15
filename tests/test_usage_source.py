@@ -9,6 +9,7 @@
 2. 增量读取（从上次字节偏移继续）必须与全量读取结果完全一致；
 3. 正在写入的半行不能被消费，等写完再读。
 """
+import datetime as dt
 import json
 import os
 import shutil
@@ -163,6 +164,51 @@ class BuildTest(unittest.TestCase):
             data = svc._build(force=False)
         self.assertEqual(data["meta"]["records"], 2)
         self.assertEqual(data["today"]["consumed"], 7)
+
+    def test_hot_refresh_skips_disk_cache_read(self):
+        """文件没变时的热刷新不该每次都重新解析几 MB 的缓存 JSON。"""
+        base = int(time.time() * 1000)
+        self._append([_line(base, mid="a", credit=2)])
+        with mock.patch.object(U.data_source, "resolve", return_value=self.state), \
+                mock.patch.object(U, "CACHE_PATH", self.cache):
+            svc = U.UsageService()
+            svc._build_safe(force=True)
+            first = svc.get()
+            self.assertIsNone(first["meta"]["error"])
+            with mock.patch.object(svc, "_load_cache", side_effect=AssertionError("不应读磁盘缓存")):
+                svc._build_safe()
+            second = svc.get()
+        self.assertIsNone(second["meta"]["error"])
+        self.assertEqual(second["meta"]["rev"], first["meta"]["rev"])
+        self.assertTrue(second["meta"]["cached"])
+
+    def test_day_heat_ignores_same_monthday_from_last_year(self):
+        """去年同月同日的记录不能被算进今年的逐日 × 小时热力格。"""
+        today = dt.date.today()
+        try:
+            old = today.replace(year=today.year - 1)
+        except ValueError:
+            self.skipTest("2 月 29 日没有去年同日")
+        def _ts(d, hour):
+            return int(dt.datetime(d.year, d.month, d.day, hour, 0, 0).timestamp() * 1000)
+        rows = [
+            {"mid": "now", "ts": _ts(today, 10), "credit": 2.0, "model": "m",
+             "tokens": 0, "cwd": "C:/p", "tool": "", "type": "assistant", "role": "assistant"},
+            {"mid": "old", "ts": _ts(old, 10), "credit": 5.0, "model": "m",
+             "tokens": 0, "cwd": "C:/p", "tool": "", "type": "assistant", "role": "assistant"},
+        ]
+        tmp = tempfile.mkdtemp(prefix="wbpts-heat-")
+        try:
+            svc = U.UsageService.__new__(U.UsageService)
+            svc.source = {"home": "C:/p", "note": ""}
+            with mock.patch.object(U, "LEDGER_PATH", os.path.join(tmp, "ledger.json")), \
+                    mock.patch.object(U, "CONFIG_PATH", os.path.join(tmp, "cfg.json")), \
+                    mock.patch.object(U, "ALIAS_PATH", os.path.join(tmp, "alias.json")):
+                out = svc._aggregate(rows)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        for key in ("7", "30", "month"):
+            self.assertEqual(out["dayHeat"][key][-1]["hours"][10], 2.0, key)
 
     def test_same_message_in_two_files_counted_once(self):
         base = int(time.time() * 1000)
